@@ -9,11 +9,7 @@ else()
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
-add_library(snr_core STATIC
-  core/src/disc.cpp
-  core/src/iso9660.cpp
-  core/src/segacd_header.cpp)
-target_include_directories(snr_core PUBLIC core/include)
+add_subdirectory(core)
 
 option(SNR_BUILD_TOOLS "Build desktop tools" ON)
 if(SNR_BUILD_TOOLS)
@@ -26,4 +22,6 @@ if(BUILD_TESTING)
   add_executable(snr_tests tests/test_main.cpp tests/test_disc.cpp)
   target_link_libraries(snr_tests PRIVATE snr_core)
   add_test(NAME snr_tests COMMAND snr_tests)
+  add_test(NAME snr_disc_usage COMMAND snr-disc)
+  set_tests_properties(snr_disc_usage PROPERTIES WILL_FAIL TRUE)
 endif()

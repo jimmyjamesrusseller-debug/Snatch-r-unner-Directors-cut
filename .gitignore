@@ -18,3 +18,7 @@ local.properties
 game/
 extracted/
 gen/
+android/.idea/
+android/app/build/
+android/build/
+*.apk

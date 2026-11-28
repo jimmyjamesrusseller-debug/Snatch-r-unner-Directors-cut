@@ -20,7 +20,23 @@ one BIN per track as redump sets ship), reads the data track's ISO9660 file syst
 Sega CD system area, and checks that the disc is the supported US release (product code
 T-95035). CHD support and the resource-pack decompressor come next.
 
-## Building
+## Android
+
+The app in `android/` builds the same C++ core with the NDK. Each CI run uploads a debug APK
+(`snatchrunner-debug-apk`) under the run's Artifacts. Install it on an arm64 phone, tap
+*Choose disc folder*, and pick the folder that holds your `.cue` and `.bin` files. The app
+reads them in place through Android's file picker and reports what it finds.
+
+Debug APKs are signed with the fixed key in `android/keystore/debug.keystore`, so a newer
+build installs over an older one. That key is public and only for debug builds.
+
+To build it yourself you need Android Studio or the Android SDK with NDK and CMake:
+
+```
+cd android && ./gradlew assembleDebug
+```
+
+## Building the desktop tools
 
 ```
 cmake -S . -B build

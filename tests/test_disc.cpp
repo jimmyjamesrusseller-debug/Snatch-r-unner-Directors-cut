@@ -3,6 +3,7 @@
 
 #include "snr/disc.h"
 #include "snr/iso9660.h"
+#include "snr/report.h"
 #include "snr/segacd_header.h"
 
 #include <cstdint>
@@ -216,13 +217,14 @@ TEST(iso_2048_cue) {
 TEST(cue_errors) {
     std::vector<Track> t;
     std::string err;
-    auto size = [](const std::string&) -> uint64_t { return 2352 * 10; };
-    CHECK(!parseCue("", "", size, t, err));
-    CHECK(!parseCue("TRACK 01 AUDIO\n", "", size, t, err));
-    CHECK(!parseCue("FILE a BINARY\nTRACK 01 MODE2/2352\nINDEX 01 00:00:00\n", "", size, t, err));
-    CHECK(!parseCue("FILE a BINARY\nTRACK 01 AUDIO\nINDEX 01 00:61:00\n", "", size, t, err));
-    CHECK(!parseCue("FILE a BINARY\nTRACK 01 AUDIO\n", "", size, t, err));
-    CHECK(parseCue("FILE a BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n", "/x/", size, t, err));
+    FileSizer size = [](const std::string&) -> uint64_t { return 2352 * 10; };
+    auto x = dirResolver("/x/");
+    CHECK(!parseCue("", x, size, t, err));
+    CHECK(!parseCue("TRACK 01 AUDIO\n", x, size, t, err));
+    CHECK(!parseCue("FILE a BINARY\nTRACK 01 MODE2/2352\nINDEX 01 00:00:00\n", x, size, t, err));
+    CHECK(!parseCue("FILE a BINARY\nTRACK 01 AUDIO\nINDEX 01 00:61:00\n", x, size, t, err));
+    CHECK(!parseCue("FILE a BINARY\nTRACK 01 AUDIO\n", x, size, t, err));
+    CHECK(parseCue("FILE a BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n", x, size, t, err));
     CHECK_EQ(t[0].file, std::string("/x/a"));
 }
 
@@ -232,3 +234,47 @@ TEST(not_a_segacd_disc) {
     std::string err;
     CHECK(!parseSegaCdHeader(blank, h, err));
 }
+
+TEST(cue_text_with_resolver_and_report) {
+    fs::path d = tempDir("resolver");
+    auto user = buildDataTrack();
+    { std::ofstream f(d / "stored-under-another-name", std::ios::binary); writeRaw2352(f, user); }
+    std::string stored = (d / "stored-under-another-name").string();
+    std::string err;
+    auto disc = Disc::fromCueText("FILE \"Track 01.bin\" BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\n",
+        [&](const std::string& name) { return name == "Track 01.bin" ? stored : std::string(); }, err);
+    CHECK(disc != nullptr);
+    if (disc) {
+        std::string report;
+        CHECK(describeDisc(*disc, report, err));
+        CHECK(report.find("target disc: yes") != std::string::npos);
+        CHECK(report.find("SUB/C.BIN") != std::string::npos);
+    }
+    CHECK(Disc::fromCueText("FILE \"gone.bin\" BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\n",
+        [](const std::string&) { return std::string(); }, err) == nullptr);
+    CHECK(err.find("gone.bin") != std::string::npos);
+    fs::remove_all(d);
+}
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+
+TEST(reads_through_open_descriptor) {
+    // Mirrors Android: the file is reachable only through an already-open descriptor.
+    fs::path d = tempDir("fd");
+    auto user = buildDataTrack();
+    fs::path bin = d / "t1.bin";
+    { std::ofstream f(bin, std::ios::binary); writeRaw2352(f, user); }
+    int fd = ::open(bin.c_str(), O_RDONLY);
+    CHECK(fd >= 0);
+    fs::remove(bin);  // the path is gone; only the descriptor remains
+    std::string err;
+    auto disc = Disc::fromCueText("FILE \"t1.bin\" BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\n",
+        [&](const std::string&) { return "fd:" + std::to_string(fd); }, err);
+    CHECK(disc != nullptr);
+    if (disc) checkVolume(*disc);
+    ::close(fd);
+    fs::remove_all(d);
+}
+#endif
