@@ -43,6 +43,11 @@ public:
 
     // Reads a word from the main CPU's address space for 68000 -> VDP DMA.
     std::function<uint16_t(uint32_t)> dmaRead;
+    // Called after a register write (for reports).
+    std::function<void(int reg, uint8_t v)> regWritten;
+    // Data port writes made while the picture is being drawn (active lines, display on), by
+    // target: VRAM, CRAM, VSRAM. For reports; the machine clears them.
+    uint32_t activeWrites[3] = {};
 
     uint8_t vram[0x10000] = {};
     uint16_t cram[64] = {};

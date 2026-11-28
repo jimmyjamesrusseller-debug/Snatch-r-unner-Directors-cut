@@ -42,6 +42,7 @@ struct RunReport {
     std::string cdAudio;                  // what the CD audio is doing at the end
     std::string pcm;                      // PCM chip state at the end
     std::string drive;                    // CD drive and Word RAM state at the end
+    std::string video;                    // VDP state and mid-frame changes in the last frame
 };
 
 class SegaCd {

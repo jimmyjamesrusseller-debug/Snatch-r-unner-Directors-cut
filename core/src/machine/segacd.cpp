@@ -241,7 +241,24 @@ struct SegaCd::Impl {
         mainBus.m = this; mainBus.isMain = true;
         subBus.m = this; subBus.isMain = false;
         vdp.dmaRead = [this](uint32_t a) { return mainPeek16(a); };
+        vdp.regWritten = [this](int r, uint8_t v) {
+            if (line < Vdp::kActiveLines && video.changes.size() < 32) {
+                char b[24];
+                std::snprintf(b, sizeof b, "L%d R%d=%02X", line, r, v);
+                video.changes.push_back(b);
+            }
+        };
     }
+
+    // What the video did during one frame, for reports (the picture's text box needs
+    // mid-frame register changes made from H-ints).
+    struct VideoFrame {
+        uint8_t regs[24] = {};             // registers at the start of the frame
+        std::vector<std::string> changes;  // register writes during active lines
+        uint32_t hints = 0;                // H-ints the main CPU took
+        uint32_t activeWrites[3] = {};     // VRAM / CRAM / VSRAM writes during active lines
+    };
+    VideoFrame video, lastVideo;
 
     // ---------------------------------------------------------------- reporting helpers
     void event(const char* fmt, ...) {
@@ -287,6 +304,7 @@ struct SegaCd::Impl {
         subCpu.setIPL(uint8_t(level));
     }
     void mainAck(int level) {
+        if (level == 4) ++video.hints;
         vdp.acknowledge(level);
         updateMainIpl();
     }
@@ -1127,6 +1145,9 @@ struct SegaCd::Impl {
 
     void runFrame() {
         uint64_t lineStartSub = subTime;
+        video = VideoFrame{};
+        for (int r = 0; r < 24; ++r) video.regs[r] = vdp.reg(r);
+        for (uint32_t& w : vdp.activeWrites) w = 0;
         for (line = 0; line < Vdp::kLines; ++line) {
             vdp.startLine(line);
             if (line < Vdp::kActiveLines) {
@@ -1156,6 +1177,8 @@ struct SegaCd::Impl {
             event("display turned %s", lastDisplay ? "on" : "off");
         }
         pcmSync();
+        for (int i = 0; i < 3; ++i) video.activeWrites[i] = vdp.activeWrites[i];
+        lastVideo = video;
         ++frame;
     }
 
@@ -1268,6 +1291,21 @@ RunReport SegaCd::report() {
                   m.cdc.reading ? "reading" : "idle", m.cdc.lba, m.ga.mode1m ? "1M" : "2M", m.ga.ret ? 1 : 0,
                   m.ga.dmna ? 1 : 0, m.ga.mainFlag, m.ga.subFlag);
     r.drive = b;
+    const auto& v = m.lastVideo;
+    std::string vs = "Video, last frame: H-ints taken " + std::to_string(v.hints) + ", H-int vector " +
+                     hex(0xFF0000u | m.ga.hintVector) + "\n    registers at the top:";
+    for (int i = 0; i < 24; ++i) {
+        std::snprintf(b, sizeof b, "%s%02X", i % 12 == 0 ? "\n     " : " ", v.regs[i]);
+        vs += b;
+    }
+    std::snprintf(b, sizeof b, "\n    writes while drawing: VRAM %u, CRAM %u, VSRAM %u", v.activeWrites[0],
+                  v.activeWrites[1], v.activeWrites[2]);
+    vs += b;
+    if (!v.changes.empty()) {
+        vs += "\n    register changes while drawing:";
+        for (size_t i = 0; i < v.changes.size(); ++i) vs += (i % 4 == 0 ? "\n     " : ", ") + v.changes[i];
+    }
+    r.video = vs;
     return r;
 }
 
@@ -1309,6 +1347,7 @@ std::string describeRun(const RunReport& r) {
     }
     if (!r.pcm.empty()) s += "  " + r.pcm + "\n";
     if (!r.drive.empty()) s += "  " + r.drive + "\n";
+    if (!r.video.empty()) s += "  " + r.video + "\n";
     s += "\nEvents\n";
     for (size_t i = 0; i < r.events.size(); ++i) {
         if (r.eventsDropped && i == kEventsFirst) {
