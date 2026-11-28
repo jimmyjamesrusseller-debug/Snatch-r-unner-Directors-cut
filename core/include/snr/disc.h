@@ -1,0 +1,53 @@
+// Disc image access: CUE/BIN parsing and raw sector reads.
+// Supports single-file and one-file-per-track (redump style) cue sheets.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace snr {
+
+enum class TrackMode { Mode1_2048, Mode1_2352, Audio };
+
+struct Track {
+    int number = 0;
+    TrackMode mode = TrackMode::Audio;
+    std::string file;          // absolute or cue-relative path to the backing file
+    uint64_t fileOffset = 0;   // byte offset of INDEX 01 inside the backing file
+    uint32_t startLba = 0;     // absolute disc LBA of INDEX 01
+    uint32_t sectorCount = 0;  // sectors from INDEX 01 to the end of the track
+    uint32_t sectorSize() const { return mode == TrackMode::Mode1_2048 ? 2048 : 2352; }
+};
+
+class Disc {
+public:
+    // Opens a .cue sheet. Returns nullptr and fills err on failure.
+    static std::unique_ptr<Disc> openCue(const std::string& cuePath, std::string& err);
+
+    const std::vector<Track>& tracks() const { return tracks_; }
+
+    // Reads one 2048-byte user-data sector from the first data track.
+    // lba is relative to the start of that track.
+    bool readDataSector(uint32_t lba, uint8_t* out2048) const;
+
+    // Reads `size` bytes starting at byte `offset` of the first data track's user data.
+    bool readData(uint64_t offset, uint8_t* out, size_t size) const;
+
+    // Reads raw 2352-byte audio frames from an audio track.
+    bool readAudio(int trackNumber, uint32_t lba, uint8_t* out, uint32_t sectors) const;
+
+    const Track* dataTrack() const;
+
+private:
+    std::vector<Track> tracks_;
+};
+
+// Parses cue sheet text. baseDir is prepended to relative FILE names.
+// fileSizes is called to learn each backing file's length (for track lengths).
+bool parseCue(const std::string& text, const std::string& baseDir,
+              uint64_t (*fileSize)(const std::string&),
+              std::vector<Track>& out, std::string& err);
+
+}  // namespace snr

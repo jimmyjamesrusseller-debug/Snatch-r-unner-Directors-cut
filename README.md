@@ -15,7 +15,24 @@ own legally dumped disc there is no game.
 
 ## Status
 
-Phase 0: repository setup. See the plan document for the phased roadmap.
+Phase 1 (groundwork): the disc reader. It opens a CUE sheet (one BIN for the whole disc, or
+one BIN per track as redump sets ship), reads the data track's ISO9660 file system and the
+Sega CD system area, and checks that the disc is the supported US release (product code
+T-95035). CHD support and the resource-pack decompressor come next.
+
+## Building
+
+```
+cmake -S . -B build
+cmake --build build
+ctest --test-dir build        # unit tests run on synthetic images, no game data needed
+```
+
+Inspect your own disc (prints tracks, header fields and the file list; writes nothing):
+
+```
+build/snr-disc "path/to/your disc.cue"
+```
 
 ## Not affiliated
 

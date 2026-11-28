@@ -1,0 +1,234 @@
+// Builds small synthetic disc images (made-up content, no game data) and reads them back.
+#include "test.h"
+
+#include "snr/disc.h"
+#include "snr/iso9660.h"
+#include "snr/segacd_header.h"
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+
+using namespace snr;
+namespace fs = std::filesystem;
+
+namespace {
+
+using Sector = std::vector<uint8_t>;
+
+void putLe32Be32(uint8_t* p, uint32_t v) {
+    for (int i = 0; i < 4; ++i) p[i] = uint8_t(v >> (8 * i));
+    for (int i = 0; i < 4; ++i) p[4 + i] = uint8_t(v >> (24 - 8 * i));
+}
+
+// Appends one directory record; returns its length.
+size_t dirRecord(uint8_t* p, const std::string& name, uint32_t lba, uint32_t size, bool dir) {
+    size_t n = name.size();
+    size_t len = 33 + n + ((33 + n) % 2);
+    std::memset(p, 0, len);
+    p[0] = uint8_t(len);
+    putLe32Be32(p + 2, lba);
+    putLe32Be32(p + 10, size);
+    p[25] = dir ? 2 : 0;
+    p[32] = uint8_t(n);
+    std::memcpy(p + 33, name.data(), n);
+    return len;
+}
+
+// User-data image (2048-byte sectors) of a tiny Sega CD data track:
+//   LBA 0: system area, LBA 16: PVD, 17: terminator, 18: root dir, 19: SUB dir,
+//   20: FILE_A.BIN (3000 bytes, spans 2 sectors), 22: B.DAT, 23: SUB/C.BIN
+std::vector<Sector> buildDataTrack() {
+    std::vector<Sector> s(24, Sector(2048, 0));
+    uint8_t* sys = s[0].data();
+    std::memcpy(sys, "SEGADISCSYSTEM  ", 16);
+    std::memcpy(sys + 0x10, "TESTVOLUME ", 11);
+    std::memcpy(sys + 0x20, "TESTSYSTEM ", 11);
+    uint8_t ip[8] = {0, 0, 0x02, 0x00, 0, 0, 0x06, 0x00};
+    std::memcpy(sys + 0x30, ip, 8);
+    uint8_t sp[8] = {0, 0, 0x08, 0x00, 0, 0, 0x10, 0x00};
+    std::memcpy(sys + 0x40, sp, 8);
+    std::memcpy(sys + 0x100, "SEGA GENESIS    ", 16);
+    std::memcpy(sys + 0x180, "GM T-95035 -00", 14);
+    std::memcpy(sys + 0x1F0, "U  ", 3);
+
+    uint8_t* pvd = s[16].data();
+    pvd[0] = 1; std::memcpy(pvd + 1, "CD001", 5); pvd[6] = 1;
+    std::memset(pvd + 40, ' ', 32); std::memcpy(pvd + 40, "TESTVOL", 7);
+    dirRecord(pvd + 156, std::string(1, '\0'), 18, 2048, true);
+    s[17][0] = 255; std::memcpy(s[17].data() + 1, "CD001", 5);
+
+    uint8_t* root = s[18].data();
+    size_t o = 0;
+    o += dirRecord(root + o, std::string(1, '\0'), 18, 2048, true);
+    o += dirRecord(root + o, std::string(1, '\1'), 18, 2048, true);
+    o += dirRecord(root + o, "B.DAT;1", 22, 5, false);
+    o += dirRecord(root + o, "FILE_A.BIN;1", 20, 3000, false);
+    o += dirRecord(root + o, "SUB", 19, 2048, true);
+
+    uint8_t* sub = s[19].data();
+    o = 0;
+    o += dirRecord(sub + o, std::string(1, '\0'), 19, 2048, true);
+    o += dirRecord(sub + o, std::string(1, '\1'), 18, 2048, true);
+    o += dirRecord(sub + o, "C.BIN;1", 23, 4, false);
+
+    for (int i = 0; i < 3000; ++i) s[20 + i / 2048][i % 2048] = uint8_t(i * 7);
+    std::memcpy(s[22].data(), "hello", 5);
+    std::memcpy(s[23].data(), "\xDE\xAD\xBE\xEF", 4);
+    return s;
+}
+
+void writeRaw2352(std::ofstream& f, const std::vector<Sector>& user) {
+    for (size_t i = 0; i < user.size(); ++i) {
+        uint8_t raw[2352] = {};
+        raw[0] = 0; std::memset(raw + 1, 0xFF, 10); raw[11] = 0;  // sync
+        raw[15] = 1;                                              // mode 1
+        std::memcpy(raw + 16, user[i].data(), 2048);
+        f.write(reinterpret_cast<char*>(raw), 2352);
+    }
+}
+
+void writeAudio(std::ofstream& f, uint32_t sectors, uint8_t fill) {
+    std::vector<char> buf(2352, char(fill));
+    for (uint32_t i = 0; i < sectors; ++i) f.write(buf.data(), 2352);
+}
+
+fs::path tempDir(const char* tag) {
+    fs::path d = fs::temp_directory_path() / (std::string("snr_test_") + tag + "_" + std::to_string(std::rand()));
+    fs::create_directories(d);
+    return d;
+}
+
+void checkVolume(const Disc& disc) {
+    uint8_t hdr[512];
+    CHECK(disc.readData(0, hdr, 512));
+    SegaCdHeader h;
+    std::string err;
+    CHECK(parseSegaCdHeader(hdr, h, err));
+    CHECK_EQ(h.volumeName, std::string("TESTVOLUME"));
+    CHECK_EQ(h.ipOffset, 0x200u);
+    CHECK_EQ(h.ipSize, 0x600u);
+    CHECK_EQ(h.spOffset, 0x800u);
+    CHECK_EQ(h.spSize, 0x1000u);
+    CHECK_EQ(h.hardware, std::string("SEGA GENESIS"));
+    CHECK(isTargetDisc(h));
+
+    IsoVolume vol;
+    SectorReader rd = [&](uint32_t lba, uint8_t* out) { return disc.readDataSector(lba, out); };
+    CHECK(readIsoVolume(rd, vol, err));
+    CHECK_EQ(vol.volumeId, std::string("TESTVOL"));
+    CHECK_EQ(vol.entries.size(), size_t(4));
+    const IsoEntry* a = vol.find("FILE_A.BIN");
+    CHECK(a != nullptr);
+    if (a) {
+        CHECK_EQ(a->size, 3000u);
+        std::vector<uint8_t> buf(a->size);
+        CHECK(disc.readData(uint64_t(a->lba) * 2048, buf.data(), buf.size()));
+        bool ok = true;
+        for (int i = 0; i < 3000; ++i) ok &= buf[i] == uint8_t(i * 7);
+        CHECK(ok);  // crosses a sector boundary
+    }
+    const IsoEntry* c = vol.find("SUB/C.BIN");
+    CHECK(c != nullptr);
+    CHECK(vol.find("SUB") != nullptr && vol.find("SUB")->isDir);
+}
+
+}  // namespace
+
+TEST(single_bin_cue) {
+    fs::path d = tempDir("single");
+    auto user = buildDataTrack();
+    {
+        std::ofstream f(d / "disc.bin", std::ios::binary);
+        writeRaw2352(f, user);
+        writeAudio(f, 150 + 10, 0x11);  // 2 s pregap + 10 sectors of track 2
+    }
+    std::ofstream(d / "disc.cue") <<
+        "FILE \"disc.bin\" BINARY\n"
+        "  TRACK 01 MODE1/2352\n"
+        "    INDEX 01 00:00:00\n"
+        "  TRACK 02 AUDIO\n"
+        "    INDEX 00 00:00:24\n"
+        "    INDEX 01 00:02:24\n";
+    std::string err;
+    auto disc = Disc::openCue((d / "disc.cue").string(), err);
+    CHECK(disc != nullptr);
+    if (!disc) { std::fprintf(stderr, "  %s\n", err.c_str()); return; }
+    CHECK_EQ(disc->tracks().size(), size_t(2));
+    CHECK_EQ(disc->tracks()[1].startLba, 24u + 150u);
+    CHECK_EQ(disc->tracks()[1].sectorCount, 10u);
+    checkVolume(*disc);
+    uint8_t frame[2352];
+    CHECK(disc->readAudio(2, 0, frame, 1));
+    CHECK_EQ(frame[0], uint8_t(0x11));
+    CHECK(!disc->readAudio(2, 10, frame, 1));
+    fs::remove_all(d);
+}
+
+TEST(redump_multi_file_cue) {
+    fs::path d = tempDir("multi");
+    auto user = buildDataTrack();
+    { std::ofstream f(d / "Game (Track 01).bin", std::ios::binary); writeRaw2352(f, user); }
+    { std::ofstream f(d / "Game (Track 02).bin", std::ios::binary); writeAudio(f, 150 + 20, 0x22); }
+    { std::ofstream f(d / "Game (Track 03).bin", std::ios::binary); writeAudio(f, 30, 0x33); }
+    std::ofstream(d / "Game.cue") <<
+        "FILE \"Game (Track 01).bin\" BINARY\r\n"
+        "  TRACK 01 MODE1/2352\r\n"
+        "    INDEX 01 00:00:00\r\n"
+        "FILE \"Game (Track 02).bin\" BINARY\r\n"
+        "  TRACK 02 AUDIO\r\n"
+        "    INDEX 00 00:00:00\r\n"
+        "    INDEX 01 00:02:00\r\n"
+        "FILE \"Game (Track 03).bin\" BINARY\r\n"
+        "  TRACK 03 AUDIO\r\n"
+        "    INDEX 01 00:00:00\r\n";
+    std::string err;
+    auto disc = Disc::openCue((d / "Game.cue").string(), err);
+    CHECK(disc != nullptr);
+    if (!disc) { std::fprintf(stderr, "  %s\n", err.c_str()); return; }
+    auto& t = disc->tracks();
+    CHECK_EQ(t.size(), size_t(3));
+    CHECK_EQ(t[1].startLba, 24u + 150u);
+    CHECK_EQ(t[1].sectorCount, 20u);
+    CHECK_EQ(t[2].startLba, 24u + 170u);
+    checkVolume(*disc);
+    uint8_t frame[2352];
+    CHECK(disc->readAudio(3, 29, frame, 1));
+    CHECK_EQ(frame[100], uint8_t(0x33));
+    fs::remove_all(d);
+}
+
+TEST(iso_2048_cue) {
+    fs::path d = tempDir("iso");
+    auto user = buildDataTrack();
+    { std::ofstream f(d / "data.iso", std::ios::binary); for (auto& s : user) f.write(reinterpret_cast<char*>(s.data()), 2048); }
+    std::ofstream(d / "d.cue") << "FILE data.iso BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\n";
+    std::string err;
+    auto disc = Disc::openCue((d / "d.cue").string(), err);
+    CHECK(disc != nullptr);
+    if (disc) checkVolume(*disc);
+    fs::remove_all(d);
+}
+
+TEST(cue_errors) {
+    std::vector<Track> t;
+    std::string err;
+    auto size = [](const std::string&) -> uint64_t { return 2352 * 10; };
+    CHECK(!parseCue("", "", size, t, err));
+    CHECK(!parseCue("TRACK 01 AUDIO\n", "", size, t, err));
+    CHECK(!parseCue("FILE a BINARY\nTRACK 01 MODE2/2352\nINDEX 01 00:00:00\n", "", size, t, err));
+    CHECK(!parseCue("FILE a BINARY\nTRACK 01 AUDIO\nINDEX 01 00:61:00\n", "", size, t, err));
+    CHECK(!parseCue("FILE a BINARY\nTRACK 01 AUDIO\n", "", size, t, err));
+    CHECK(parseCue("FILE a BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n", "/x/", size, t, err));
+    CHECK_EQ(t[0].file, std::string("/x/a"));
+}
+
+TEST(not_a_segacd_disc) {
+    uint8_t blank[512] = {};
+    SegaCdHeader h;
+    std::string err;
+    CHECK(!parseSegaCdHeader(blank, h, err));
+}
