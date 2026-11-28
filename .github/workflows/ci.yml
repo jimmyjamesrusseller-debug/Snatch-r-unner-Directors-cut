@@ -29,15 +29,27 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Build debug APK
         working-directory: android
+        env:
+          SNR_BUILD_NUMBER: ${{ github.run_number }}
         run: ./gradlew --no-daemon assembleDebug
+      - name: Name the APK after its version
+        run: |
+          VERSION="0.1.${{ github.run_number }}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "snatchrunner-v$VERSION-debug.apk"
       - name: Check APK is signed with the fixed debug key
         run: |
           APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$APKSIGNER" verify --print-certs android/app/build/outputs/apk/debug/app-debug.apk | tee certs.txt
+          "$APKSIGNER" verify --print-certs "snatchrunner-v$VERSION-debug.apk" | tee certs.txt
           grep -qi "2ea49cdc432d28c834a4d5bed357d61e0e218bad838fff3511ac216999192e32" certs.txt
+      - name: Check APK version matches its file name
+        run: |
+          AAPT2=$(ls -d "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+          "$AAPT2" dump badging "snatchrunner-v$VERSION-debug.apk" | head -1 | tee badging.txt
+          grep -q "versionName='$VERSION'" badging.txt
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: snatchrunner-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: snatchrunner-v${{ env.VERSION }}-debug
+          path: snatchrunner-v${{ env.VERSION }}-debug.apk
           if-no-files-found: error
