@@ -2,6 +2,7 @@
 
 #include "cpu.h"
 #include "fm.h"
+#include "justifier.h"
 #include "pcm.h"
 #include "snr/iso9660.h"
 #include "snr/segacd_header.h"
@@ -206,10 +207,12 @@ struct SegaCd::Impl {
         std::vector<uint8_t> data;
     };
     std::vector<BramFile> bramFiles;
+    uint32_t bramChanges = 0;      // counts writes, deletes and formats, so the app knows to save
 
     bool z80BusReq = false;
     uint8_t ioData[3] = {}, ioCtrl[3] = {};
     uint8_t pad = 0;               // buttons held, SegaCd::kPad* bits
+    Justifier gun;                 // light gun in port 2 (host input: kept across resets)
     std::vector<uint32_t> fb = std::vector<uint32_t>(size_t(SegaCd::kScreenWidth) * SegaCd::kScreenHeight, 0xFF000000u);
     int fbWidth = 320;
     uint64_t psgWrites = 0;
@@ -352,6 +355,8 @@ struct SegaCd::Impl {
                 if (th) held = uint8_t((pad & 0x0F) | ((pad & SegaCd::kPadB) ? 0x10 : 0) | ((pad & SegaCd::kPadC) ? 0x20 : 0));
                 else held = uint8_t((pad & 0x03) | ((pad & SegaCd::kPadA) ? 0x10 : 0) | ((pad & SegaCd::kPadStart) ? 0x20 : 0));
                 in = th ? uint8_t(0x7F & ~held) : uint8_t(0x33 & ~held);
+            } else if (p == 1 && gun.connected) {
+                in = gun.read(uint8_t(ioData[1] & ioCtrl[1]));
             }
             return uint8_t((ioData[p] & ioCtrl[p] & 0x7F) | (in & ~ioCtrl[p] & 0x7F) | (ioData[p] & 0x80));
         }
@@ -477,7 +482,12 @@ struct SegaCd::Impl {
         if (a >= 0xC00000 && a < 0xC00020) {
             uint32_t o = a & 0x1F;
             if (o < 4) vdp.writeData(v);
-            else if (o < 8) { vdp.writeControl(v); updateMainIpl(); }
+            else if (o < 8) {
+                vdp.writeControl(v);
+                if (vdp.takeLatchRequest())
+                    vdp.setHvLatch(0x10000 | vdp.hvCounter(int(mainTime - lineStartMain), int(kMainPerLine)));
+                updateMainIpl();
+            }
             else if (o >= 0x10) ++psgWrites;
             return;
         }
@@ -991,7 +1001,7 @@ struct SegaCd::Impl {
         subCpu.setCarry(carry);
     }
 
-    // Backup RAM (internal, 8 KB). Kept in memory only for now.
+    // Backup RAM (internal, 8 KB), as a list of files. The app saves it with saveBackupRam().
     int bramFree() const {
         int used = 3 + int((bramFiles.size() + 1) / 2);  // header blocks + directory entries
         for (const BramFile& f : bramFiles) used += f.blocks;
@@ -1039,16 +1049,17 @@ struct SegaCd::Impl {
                 if (old >= 0) bramFiles.erase(bramFiles.begin() + old);
                 if (bramFree() < f.blocks + 1) { carry = true; break; }
                 bramFiles.push_back(std::move(f));
-                event("sub: backup RAM save written (kept in memory only)");
+                ++bramChanges;
+                event("sub: backup RAM save written");
                 break;
             }
             case 5: {  // BRMDEL
                 int i = bramFind(a0);
                 if (i < 0) carry = true;
-                else bramFiles.erase(bramFiles.begin() + i);
+                else { bramFiles.erase(bramFiles.begin() + i); ++bramChanges; }
                 break;
             }
-            case 6: bramFiles.clear(); break;  // BRMFORMAT
+            case 6: bramFiles.clear(); ++bramChanges; break;  // BRMFORMAT
             case 8: {  // BRMVERIFY
                 int i = bramFind(a0);
                 if (i < 0) { carry = true; break; }
@@ -1158,6 +1169,21 @@ struct SegaCd::Impl {
         }
     }
 
+    // The light gun sees the beam on its line: with port 2's /HL enabled, that raises the
+    // external interrupt (if enabled) and latches the HV counter. Games that never switch the
+    // latch on (register 0 bit 1) still get the value for that line, as on other emulators.
+    void gunLine() {
+        if (!gun.connected) return;
+        uint8_t out = uint8_t(ioData[1] & ioCtrl[1]);
+        if (gun.onScreen && line == gun.y && line < Vdp::kActiveLines && Justifier::blueSelected(out) &&
+            (ioCtrl[1] & 0x80)) {
+            if (vdp.reg(11) & 0x08) vdp.raiseExternal();
+            vdp.setHvLatch(((vdp.reg(0) & 0x02) ? 0x10000u : 0x20000u) | gun.hvAt());
+        } else if (vdp.hvLatch() & 0x20000) {
+            vdp.setHvLatch(0);
+        }
+    }
+
     void runFrame() {
         uint64_t lineStartSub = subTime;
         video = VideoFrame{};
@@ -1165,6 +1191,7 @@ struct SegaCd::Impl {
         for (uint32_t& w : vdp.activeWrites) w = 0;
         for (line = 0; line < Vdp::kLines; ++line) {
             vdp.startLine(line);
+            gunLine();
             if (line < Vdp::kActiveLines) {
                 vdp.renderLine(line, &fb[size_t(line) * SegaCd::kScreenWidth]);
                 if (line == 0) fbWidth = vdp.lineWidth();
@@ -1330,6 +1357,66 @@ bool SegaCd::loadBootPrograms(const Disc& disc, std::string& err) {
 }
 
 void SegaCd::setPad(uint8_t buttons) { impl_->pad = buttons; }
+void SegaCd::setGun(bool connected, int x, int y, bool onScreen, bool trigger) {
+    Justifier& g = impl_->gun;
+    g.connected = connected;
+    g.x = std::clamp(x, 0, kScreenWidth - 1);
+    g.y = std::clamp(y, 0, kScreenHeight - 1);
+    g.onScreen = connected && onScreen;
+    g.trigger = connected && trigger;
+}
+
+// Backup RAM file: "SNRBRAM1", file count (u16), then per file: name (11 bytes), flag (u8),
+// blocks (u16), data length (u32), data. Big-endian.
+static constexpr char kBramMagic[8] = {'S', 'N', 'R', 'B', 'R', 'A', 'M', '1'};
+std::vector<uint8_t> SegaCd::saveBackupRam() const {
+    std::vector<uint8_t> out(kBramMagic, kBramMagic + 8);
+    auto put = [&](uint32_t v, int bytes) { for (int i = bytes - 1; i >= 0; --i) out.push_back(uint8_t(v >> (8 * i))); };
+    put(uint32_t(impl_->bramFiles.size()), 2);
+    for (const auto& f : impl_->bramFiles) {
+        out.insert(out.end(), f.name, f.name + 11);
+        put(f.flag, 1);
+        put(f.blocks, 2);
+        put(uint32_t(f.data.size()), 4);
+        out.insert(out.end(), f.data.begin(), f.data.end());
+    }
+    return out;
+}
+bool SegaCd::loadBackupRam(const std::vector<uint8_t>& in) {
+    size_t at = 0;
+    auto get = [&](int bytes, uint32_t& v) {
+        if (in.size() - at < size_t(bytes)) return false;
+        v = 0;
+        for (int i = 0; i < bytes; ++i) v = v << 8 | in[at++];
+        return true;
+    };
+    if (in.size() < 10 || std::memcmp(in.data(), kBramMagic, 8) != 0) return false;
+    at = 8;
+    uint32_t count = 0;
+    if (!get(2, count) || count > 128) return false;
+    std::vector<Impl::BramFile> files;
+    for (uint32_t i = 0; i < count; ++i) {
+        Impl::BramFile f;
+        if (in.size() - at < 11) return false;
+        std::memcpy(f.name, &in[at], 11);
+        at += 11;
+        uint32_t flag = 0, blocks = 0, len = 0;
+        if (!get(1, flag) || !get(2, blocks) || !get(4, len)) return false;
+        if (len != blocks * (flag ? 32u : 64u) || in.size() - at < len) return false;
+        f.flag = uint8_t(flag);
+        f.blocks = uint16_t(blocks);
+        f.data.assign(in.begin() + long(at), in.begin() + long(at + len));
+        at += len;
+        files.push_back(std::move(f));
+    }
+    if (at != in.size()) return false;
+    uint32_t used = 3 + (count + 1) / 2;  // as in bramFree()
+    for (const auto& f : files) used += f.blocks;
+    if (used > 128) return false;
+    impl_->bramFiles = std::move(files);
+    return true;
+}
+uint32_t SegaCd::backupRamChanges() const { return impl_->bramChanges; }
 const uint32_t* SegaCd::framebuffer() const { return impl_->fb.data(); }
 int SegaCd::frameWidth() const { return impl_->fbWidth; }
 bool SegaCd::running() const { return impl_->disc && !(impl_->rep.main.stopped && impl_->rep.sub.stopped); }

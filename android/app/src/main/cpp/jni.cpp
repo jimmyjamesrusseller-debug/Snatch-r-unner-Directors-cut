@@ -67,6 +67,7 @@ std::unique_ptr<snr::Disc> discFromCue(JNIEnv* env, jstring cueText, jobjectArra
 struct Game {
     std::unique_ptr<snr::Disc> disc;
     snr::SegaCd machine;
+    uint32_t savedChanges = 0;        // backupRamChanges() when the app last took the saves
     std::unique_ptr<AudioOut> audio;  // declared last: stops before the machine goes away
 };
 std::string g_lastError;
@@ -133,6 +134,38 @@ Java_io_github_snatchrunner_NativeCore_runFrame(JNIEnv* env, jclass, jlong handl
     if (env->GetArrayLength(pixels) >= kPixels)
         env->SetIntArrayRegion(pixels, 0, kPixels, reinterpret_cast<const jint*>(game->machine.framebuffer()));
     return game->machine.running() ? game->machine.frameWidth() : 0;
+}
+
+// Light gun in port 2: aimed picture pixel, on/off the screen, trigger.
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_snatchrunner_NativeCore_setGun(JNIEnv*, jclass, jlong handle, jboolean connected, jint x, jint y,
+                                              jboolean onScreen, jboolean trigger) {
+    auto* game = reinterpret_cast<Game*>(handle);
+    if (game) game->machine.setGun(connected, x, y, onScreen, trigger);
+}
+
+// Puts saved backup RAM back (before the first frame). False if the data is not a valid save.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_snatchrunner_NativeCore_loadBackupRam(JNIEnv* env, jclass, jlong handle, jbyteArray data) {
+    auto* game = reinterpret_cast<Game*>(handle);
+    if (!game || !data) return JNI_FALSE;
+    std::vector<uint8_t> bytes(static_cast<size_t>(env->GetArrayLength(data)));
+    env->GetByteArrayRegion(data, 0, jsize(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
+    if (!game->machine.loadBackupRam(bytes)) return JNI_FALSE;
+    game->savedChanges = game->machine.backupRamChanges();
+    return JNI_TRUE;
+}
+
+// The backup RAM to save, or null if the game has not changed it since the last call.
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_io_github_snatchrunner_NativeCore_takeBackupRam(JNIEnv* env, jclass, jlong handle) {
+    auto* game = reinterpret_cast<Game*>(handle);
+    if (!game || game->machine.backupRamChanges() == game->savedChanges) return nullptr;
+    game->savedChanges = game->machine.backupRamChanges();
+    std::vector<uint8_t> bytes = game->machine.saveBackupRam();
+    jbyteArray out = env->NewByteArray(jsize(bytes.size()));
+    if (out) env->SetByteArrayRegion(out, 0, jsize(bytes.size()), reinterpret_cast<const jbyte*>(bytes.data()));
+    return out;
 }
 
 extern "C" JNIEXPORT jstring JNICALL

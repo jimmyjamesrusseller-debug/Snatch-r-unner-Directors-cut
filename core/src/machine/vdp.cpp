@@ -9,7 +9,8 @@ void Vdp::reset() {
     std::memset(cram, 0, sizeof cram);
     std::memset(vsram, 0, sizeof vsram);
     std::memset(reg_, 0, sizeof reg_);
-    pending_ = fillPending_ = vblank_ = vintPending_ = hintPending_ = false;
+    pending_ = fillPending_ = vblank_ = vintPending_ = hintPending_ = extPending_ = latchRequest_ = false;
+    hvLatch_ = 0;
     code_ = 0;
     addr_ = 0;
     hcounter_ = 0;
@@ -36,12 +37,14 @@ void Vdp::startLine(int line) {
 int Vdp::irqLevel() const {
     if (vintPending_ && (reg_[1] & 0x20)) return 6;
     if (hintPending_ && (reg_[0] & 0x10)) return 4;
+    if (extPending_ && (reg_[11] & 0x08)) return 2;
     return 0;
 }
 
 void Vdp::acknowledge(int level) {
     if (level == 6) vintPending_ = false;
     else if (level == 4) hintPending_ = false;
+    else if (level == 2) extPending_ = false;
 }
 
 uint16_t Vdp::readControl() {
@@ -53,6 +56,7 @@ uint16_t Vdp::readControl() {
 }
 
 uint16_t Vdp::hvCounter(int cycleInLine, int cyclesPerLine) const {
+    if (hvLatch_ && (reg_[1] & 0x04)) return uint16_t(hvLatch_);
     int v = line_ <= 0xEA ? line_ : line_ - 6;  // NTSC V28 jumps from $EA to $E5
     int h = cycleInLine * 0x100 / cyclesPerLine;
     h = h < 0xB7 ? h : (h - 0xB7 + 0xE4) & 0xFF;  // H40 jumps from $B6 to $E4
@@ -71,6 +75,10 @@ void Vdp::writeControl(uint16_t v) {
     if ((v & 0xC000) == 0x8000) {
         int r = (v >> 8) & 0x1F;
         if (r < 24) {
+            if (r == 0) {
+                if (!(v & 0x02)) hvLatch_ = 0;                     // HV counter runs freely again
+                else if (!(reg_[0] & 0x02)) latchRequest_ = true;  // freeze it now
+            }
             reg_[r] = uint8_t(v);
             if (regWritten) regWritten(r, uint8_t(v));
         }

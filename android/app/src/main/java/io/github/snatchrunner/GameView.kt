@@ -13,13 +13,33 @@ import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.min
 
-/** Shows the game picture and on-screen pad controls (D-pad, A, B, C, Start). */
+/** Shows the game picture and on-screen pad controls (D-pad, A, B, C, Start). With the light gun
+ *  on, a tap on the picture aims and shoots there; a tap off the picture, or a second finger,
+ *  shoots off the screen, which reloads. */
 class GameView(context: Context) : View(context) {
 
     /** Buttons held right now, as [Pad] bits. Read by the emulation thread. */
     @Volatile
     var pad = 0
         private set
+
+    /** Light gun (Konami Justifier in port 2) on or off. */
+    @Volatile
+    var gunEnabled = true
+
+    /** The light gun for one frame, in picture pixels. */
+    class Gun(val connected: Boolean, val x: Int, val y: Int, val onScreen: Boolean, val trigger: Boolean)
+
+    private val gunLock = Any()
+    private var gunX = 0
+    private var gunY = 0
+    private var gunOnScreen = false
+    private val shotPointers = HashSet<Int>()  // fingers that are shooting (not on a control)
+    private var shots = 0                      // shots started; the emulation thread catches up
+    private var seenShots = 0
+    private var holdFrames = 0
+    private var lastTrigger = false
+    private var shotAtMs = 0L
 
     private val lock = Any()
     private val frame = Bitmap.createBitmap(SCREEN_W, SCREEN_H, Bitmap.Config.ARGB_8888)
@@ -49,6 +69,25 @@ class GameView(context: Context) : View(context) {
             if (width > 0) frameWidth = width
         }
         postInvalidateOnAnimation()
+    }
+
+    /** Called once per frame by the emulation thread. A shot holds the trigger for at least
+     *  [SHOT_FRAMES] frames, and a new shot lets go for one frame first, so every tap counts. */
+    fun gunFrame(): Gun = synchronized(gunLock) {
+        var trigger: Boolean
+        if (shots != seenShots && lastTrigger) {
+            trigger = false
+        } else {
+            if (shots != seenShots) {
+                seenShots = shots
+                holdFrames = SHOT_FRAMES
+            } else if (holdFrames > 0) {
+                holdFrames--
+            }
+            trigger = shotPointers.isNotEmpty() || holdFrames > 0
+        }
+        lastTrigger = trigger
+        Gun(gunEnabled, gunX, gunY, gunOnScreen, trigger)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -90,6 +129,18 @@ class GameView(context: Context) : View(context) {
             src.set(0, 0, frameWidth, SCREEN_H)
             canvas.drawBitmap(frame, src, gameRect, picturePaint)
         }
+        val sinceShot = System.currentTimeMillis() - shotAtMs
+        if (sinceShot < 200) {
+            synchronized(gunLock) {
+                if (gunOnScreen) {
+                    val sx = gameRect.left + (gunX + 0.5f) * gameRect.width() / frameWidth
+                    val sy = gameRect.top + (gunY + 0.5f) * gameRect.height() / SCREEN_H
+                    fill.color = 0xCCFF4040.toInt()
+                    canvas.drawCircle(sx, sy, gameRect.height() / 40f, fill)
+                }
+            }
+            postInvalidateOnAnimation()
+        }
         val held = pad
         fill.color = if (held and (Pad.UP or Pad.DOWN or Pad.LEFT or Pad.RIGHT) != 0) 0x66FFFFFF else 0x33FFFFFF
         canvas.drawCircle(dpad.cx, dpad.cy, dpad.r, fill)
@@ -107,6 +158,31 @@ class GameView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        synchronized(gunLock) {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                    val i = e.actionIndex
+                    val x = e.getX(i)
+                    val y = e.getY(i)
+                    if (gunEnabled && hit(x, y) == 0) {
+                        // On the picture: shoot there. Off it, or a second finger: reload.
+                        aim(x, y, gameRect.contains(x, y) && shotPointers.isEmpty())
+                        shotPointers.add(e.getPointerId(i))
+                        ++shots
+                        shotAtMs = System.currentTimeMillis()
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    // Holding the first shooting finger down and sliding it moves the aim.
+                    if (shotPointers.size == 1 && gunOnScreen) {
+                        val i = e.findPointerIndex(shotPointers.first())
+                        if (i >= 0 && gameRect.contains(e.getX(i), e.getY(i))) aim(e.getX(i), e.getY(i), true)
+                    }
+                }
+                MotionEvent.ACTION_POINTER_UP -> shotPointers.remove(e.getPointerId(e.actionIndex))
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> shotPointers.clear()
+            }
+        }
         var bits = 0
         val lifted = when (e.actionMasked) {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> -2
@@ -116,6 +192,7 @@ class GameView(context: Context) : View(context) {
         if (lifted != -2) {
             for (i in 0 until e.pointerCount) {
                 if (i == lifted) continue
+                if (synchronized(gunLock) { e.getPointerId(i) in shotPointers }) continue
                 bits = bits or hit(e.getX(i), e.getY(i))
             }
         }
@@ -124,6 +201,15 @@ class GameView(context: Context) : View(context) {
             invalidate()
         }
         return true
+    }
+
+    /** Points the gun at a screen position (call with gunLock held). */
+    private fun aim(x: Float, y: Float, onScreen: Boolean) {
+        gunOnScreen = onScreen
+        if (!onScreen) return
+        val w = synchronized(lock) { frameWidth }
+        gunX = ((x - gameRect.left) * w / gameRect.width()).toInt().coerceIn(0, w - 1)
+        gunY = ((y - gameRect.top) * SCREEN_H / gameRect.height()).toInt().coerceIn(0, SCREEN_H - 1)
     }
 
     private fun hit(x: Float, y: Float): Int {
@@ -151,5 +237,6 @@ class GameView(context: Context) : View(context) {
     companion object {
         const val SCREEN_W = 320
         const val SCREEN_H = 224
+        private const val SHOT_FRAMES = 4
     }
 }

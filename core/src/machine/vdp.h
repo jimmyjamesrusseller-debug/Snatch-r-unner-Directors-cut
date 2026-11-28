@@ -26,7 +26,19 @@ public:
     // Called when the V-blank interrupt is raised (a little after V-blank starts).
     void raiseVint() { vintPending_ = true; }
 
-    // Highest interrupt level the VDP is asserting (6 = V-int, 4 = H-int, 0 = none).
+    // A light gun pulled the TH line of a control port: the external interrupt (level 2, when
+    // register 11 bit 3 enables it).
+    void raiseExternal() { extPending_ = true; }
+    // Latched HV counter: 0 = free running; else bit 16 = latched by the game's choice (register 0
+    // bit 1), bit 17 = latched by a light gun only (cleared again on other lines), low 16 bits =
+    // the value. While latched, the HV counter port returns the value (mode 5).
+    void setHvLatch(uint32_t v) { hvLatch_ = v; }
+    uint32_t hvLatch() const { return hvLatch_; }
+    // True once after register 0 bit 1 was switched on: the machine then latches the HV counter
+    // at that moment (the VDP does not know the time within the line).
+    bool takeLatchRequest() { bool r = latchRequest_; latchRequest_ = false; return r; }
+
+    // Highest interrupt level the VDP is asserting (6 = V-int, 4 = H-int, 2 = external, 0 = none).
     int irqLevel() const;
     void acknowledge(int level);
 
@@ -69,6 +81,9 @@ private:
     bool vblank_ = false;
     bool vintPending_ = false;
     bool hintPending_ = false;
+    bool extPending_ = false;
+    bool latchRequest_ = false;
+    uint32_t hvLatch_ = 0;
     int hcounter_ = 0;
     int line_ = 0;
     uint64_t portWrites_ = 0;

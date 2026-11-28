@@ -509,3 +509,115 @@ TEST(machine_reads_the_pad) {
     CHECK(silent);
     fs::remove_all(d);
 }
+
+// Light gun: a main program that sets up port 2 for the Justifier like a gun game does, with a
+// level 2 handler that stores the HV counter and counts shots seen.
+//   move.b #$E0,$A1000B (port 2: /HL on, TH and TR outputs); move.b #0,$A10005 (TH low, blue gun)
+//   move.w #$4EF9,$FFFD12; move.l #handler,$FFFD14 (level 2 jump slot)
+//   move.w #$8B08,$C00004 (external interrupt on); move.w #$8144,$C00004 (display, mode 5)
+//   move.w #$8002,$C00004 (HV latch on); move.w #$2000,sr
+//   loop: move.b $A10005,$FF1000; bra.s loop
+//   handler: move.w $C00008,$FF1002; addq.w #1,$FF1004; rte
+TEST(machine_reads_the_light_gun) {
+    fs::path d = tempDir("machine4");
+    auto user = buildDataTrack();
+    putWords(user[0], 0x200, {0x13fc, 0x00e0, 0x00a1, 0x000b, 0x13fc, 0x0000, 0x00a1, 0x0005, 0x33fc, 0x4ef9,
+                              0x00ff, 0xfd12, 0x23fc, 0x00ff, 0x004a, 0x00ff, 0xfd14, 0x33fc, 0x8b08, 0x00c0,
+                              0x0004, 0x33fc, 0x8144, 0x00c0, 0x0004, 0x33fc, 0x8002, 0x00c0, 0x0004, 0x46fc,
+                              0x2000, 0x13f9, 0x00a1, 0x0005, 0x00ff, 0x1000, 0x60f4, 0x33f9, 0x00c0, 0x0008,
+                              0x00ff, 0x1002, 0x5279, 0x00ff, 0x1004, 0x4e73});
+    putWords(user[1], 0x20, {0x0008, 0x0008, 0x0008, 0x0008, 0x60fe});
+    auto disc = machineDisc(d, user);
+    CHECK(disc != nullptr);
+    if (!disc) return;
+    SegaCd m;
+    std::string err;
+    CHECK(m.loadBootPrograms(*disc, err));
+
+    // No gun: port 2 reads as empty (input pins high), no level 2 interrupts.
+    m.runFrame();
+    m.runFrame();
+    CHECK_EQ(m.mainRead8(0xFF1000), uint8_t(0x1F));
+    CHECK_EQ(mainWord(m, 0xFF1004), uint16_t(0));
+
+    // Gun aimed at (100, 50), trigger up: one interrupt per frame, HV latched at that spot.
+    m.setGun(true, 100, 50, true, false);
+    m.runFrame();
+    m.runFrame();
+    CHECK_EQ(mainWord(m, 0xFF1004), uint16_t(2));
+    CHECK_EQ(mainWord(m, 0xFF1002), uint16_t(50 << 8 | 50));
+    CHECK_EQ(m.mainRead8(0xFF1000), uint8_t(0x13));  // TH low: trigger and start up (D0, D1 high)
+
+    // Trigger pulled at (200, 180).
+    m.setGun(true, 200, 180, true, true);
+    m.runFrame();
+    CHECK_EQ(mainWord(m, 0xFF1004), uint16_t(3));
+    CHECK_EQ(mainWord(m, 0xFF1002), uint16_t(180 << 8 | 100));
+    CHECK_EQ(m.mainRead8(0xFF1000), uint8_t(0x12));  // D0 low: trigger
+
+    // Shot off the screen (reload): trigger reads pulled, but the gun sees no beam.
+    m.setGun(true, 0, 0, false, true);
+    m.runFrame();
+    m.runFrame();
+    CHECK_EQ(mainWord(m, 0xFF1004), uint16_t(3));
+    CHECK_EQ(m.mainRead8(0xFF1000), uint8_t(0x12));
+    CHECK(m.running());
+    fs::remove_all(d);
+}
+
+// Backup RAM survives a restart through saveBackupRam / loadBackupRam. The SP init reads a save
+// (carry -> $9100), then writes it (carry -> $9101):
+//   lea name(pc),a0; lea $9000,a1; moveq #3,d0 (BRMREAD); jsr $5F16; scs $9100
+//   lea name(pc),a0; lea data(pc),a1; moveq #4,d0 (BRMWRITE); jsr $5F16; scs $9101; rts
+//   name: "SNRTESTSAVE", flag 0, 1 block; data: 64 x $5A
+TEST(machine_keeps_backup_ram) {
+    fs::path d = tempDir("machine5");
+    auto user = buildDataTrack();
+    putWords(user[0], 0x200, {0x60fe});
+    std::vector<uint16_t> sp = {0x0008, 0x0032, 0x0032, 0x0032, 0x41fa, 0x002a, 0x43f9, 0x0000, 0x9000, 0x7003,
+                                0x4eb8, 0x5f16, 0x55f9, 0x0000, 0x9100, 0x41fa, 0x0014, 0x43fa, 0x001e, 0x7004,
+                                0x4eb8, 0x5f16, 0x55f9, 0x0000, 0x9101, 0x4e75, 0x534e, 0x5254, 0x4553, 0x5453,
+                                0x4156, 0x4500, 0x0001};
+    for (int i = 0; i < 32; ++i) sp.push_back(0x5a5a);
+    size_t at = 0x20;
+    for (uint16_t w : sp) { user[1][at++] = uint8_t(w >> 8); user[1][at++] = uint8_t(w); }
+    auto disc = machineDisc(d, user);
+    CHECK(disc != nullptr);
+    if (!disc) return;
+
+    std::vector<uint8_t> saved;
+    {
+        SegaCd m;
+        std::string err;
+        CHECK(m.loadBootPrograms(*disc, err));
+        CHECK_EQ(m.backupRamChanges(), 0u);
+        m.runFrame();
+        CHECK_EQ(m.subRead8(0x9100), uint8_t(0xFF));  // nothing to read yet
+        CHECK_EQ(m.subRead8(0x9101), uint8_t(0x00));  // written
+        CHECK_EQ(m.backupRamChanges(), 1u);
+        saved = m.saveBackupRam();
+        CHECK_EQ(saved.size(), size_t(8 + 2 + 11 + 1 + 2 + 4 + 64));
+    }
+    {
+        SegaCd m;
+        std::string err;
+        CHECK(m.loadBootPrograms(*disc, err));
+        CHECK(m.loadBackupRam(saved));
+        m.runFrame();
+        CHECK_EQ(m.subRead8(0x9100), uint8_t(0x00));  // found after the restart
+        CHECK_EQ(m.subRead8(0x9000), uint8_t(0x5A));
+        CHECK_EQ(m.subRead8(0x903F), uint8_t(0x5A));
+        CHECK(m.saveBackupRam() == saved);
+
+        // Damaged files are refused and leave the saves alone.
+        std::vector<uint8_t> bad = saved;
+        bad.pop_back();
+        CHECK(!m.loadBackupRam(bad));
+        bad = saved;
+        bad[0] = 'X';
+        CHECK(!m.loadBackupRam(bad));
+        CHECK(!m.loadBackupRam({}));
+        CHECK(m.saveBackupRam() == saved);
+    }
+    fs::remove_all(d);
+}

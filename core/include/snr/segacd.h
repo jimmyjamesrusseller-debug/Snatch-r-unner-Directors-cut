@@ -61,6 +61,15 @@ public:
     static constexpr uint8_t kPadUp = 0x01, kPadDown = 0x02, kPadLeft = 0x04, kPadRight = 0x08,
                              kPadB = 0x10, kPadC = 0x20, kPadA = 0x40, kPadStart = 0x80;
     void setPad(uint8_t buttons);
+    // Konami Justifier light gun in port 2 (empty while not connected). x, y: the aimed picture
+    // pixel (x within frameWidth()). onScreen false = aimed off the screen (a shot there reloads).
+    void setGun(bool connected, int x, int y, bool onScreen, bool trigger);
+    // The internal backup RAM (saved games), to keep between runs. Load it after
+    // loadBootPrograms (which empties it). backupRamChanges() goes up whenever the game writes,
+    // deletes or formats, so the app knows when to save.
+    std::vector<uint8_t> saveBackupRam() const;
+    bool loadBackupRam(const std::vector<uint8_t>& data);
+    uint32_t backupRamChanges() const;
     void runFrame();
     // The last frame: kScreenWidth x kScreenHeight pixels, 0xAARRGGBB. frameWidth() is 320 or 256
     // (H40 / H32 mode); pixels to the right of it are black.

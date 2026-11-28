@@ -30,6 +30,11 @@ plays the sound (the YM2612 through [ymfm](https://github.com/aaronsgiles/ymfm),
 the RF5C164 PCM chip; CD audio tracks) and takes touch input. Back pauses the game and shows a
 report of what the machine is doing.
 
+Shooting scenes: the app emulates a Konami Justifier light gun in port 2, so tapping the picture
+aims and shoots there. A tap off the picture, or with a second finger, shoots off the screen
+(reload). The gun can be switched off in the Back menu. Saved games (the console's backup RAM)
+are stored in the app's own storage and come back on the next start.
+
 ## Android
 
 The app in `android/` builds the same C++ core with the NDK. Each CI run uploads a debug APK named

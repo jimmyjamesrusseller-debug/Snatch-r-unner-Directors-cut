@@ -30,6 +30,19 @@ object NativeCore {
     @JvmStatic
     external fun runFrame(handle: Long, pad: Int, pixels: IntArray): Int
 
+    /** Light gun (Konami Justifier) in port 2. x, y: aimed picture pixel (x within the width
+     *  [runFrame] returns). onScreen false = aimed off the screen, so a shot reloads. */
+    @JvmStatic
+    external fun setGun(handle: Long, connected: Boolean, x: Int, y: Int, onScreen: Boolean, trigger: Boolean)
+
+    /** Puts saved games (from [takeBackupRam]) back before the first frame. False if not valid. */
+    @JvmStatic
+    external fun loadBackupRam(handle: Long, data: ByteArray): Boolean
+
+    /** The saved games to store, or null if unchanged since the last call. */
+    @JvmStatic
+    external fun takeBackupRam(handle: Long): ByteArray?
+
     /** The same report as the disc screen's boot run, for the game so far. */
     @JvmStatic
     external fun gameReport(handle: Long): String
