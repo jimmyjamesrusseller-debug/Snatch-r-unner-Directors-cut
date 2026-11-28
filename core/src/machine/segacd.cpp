@@ -1,19 +1,55 @@
 #include "snr/segacd.h"
 
 #include "cpu.h"
+#include "snr/iso9660.h"
 #include "snr/segacd_header.h"
+#include "vdp.h"
 
+#include <algorithm>
+#include <array>
+#include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <set>
 
 namespace snr {
 namespace {
 
-constexpr uint32_t kMainRam = 0xFF0000, kMainRamSize = 0x10000;
+constexpr uint32_t kMainRamSize = 0x10000;
 constexpr uint32_t kPrgRamSize = 0x80000;   // sub PRG-RAM, 512 KB
 constexpr uint32_t kWordRamSize = 0x40000;  // 256 KB (2M mode)
 constexpr uint32_t kSpLoad = 0x6000;
-constexpr uint32_t kIpDiscStart = 0x200;    // IP is read from this offset of the data track
+constexpr uint32_t kIpDiscStart = 0x200;    // the IP is read from this offset of the data track
+
+// Timing (NTSC). Main 68000 at 7.67 MHz, sub 68000 at 12.5 MHz, 262 lines per frame.
+constexpr uint64_t kMainPerLine = 488;
+constexpr uint64_t kSubPerLine = 796;
+constexpr uint64_t kVintDelay = 110;        // the V-int follows the V-blank flag by ~110 main cycles
+constexpr uint64_t kInterleave = 32;        // main cycles per CPU switch
+constexpr uint64_t kSubClock = 12500000;
+constexpr uint64_t kSectorCycles = kSubClock / 75;   // 1x drive: 75 sectors per second
+constexpr uint64_t kSeekCycles = kSubClock * 3 / 10;
+constexpr uint64_t kTimerTick = 384;        // sub timer unit, 30.72 us
+
+// Stand-in BIOS layout. The addresses the game calls are fixed by the real BIOS; the code
+// behind them is ours.
+constexpr uint32_t kMainSsp = 0xFFFD00;
+constexpr uint32_t kMainRte = 0x0009A4;
+constexpr uint32_t kMainLicense = 0x364;    // jsr: region licence screen (skipped)
+constexpr uint32_t kMainSetVint = 0x368;    // jsr: a1 = V-int handler
+constexpr uint32_t kMainRestart = 0x28C;    // jmp: back to the BIOS menu
+constexpr uint32_t kMainBuram = 0x70EE;     // RAM-cartridge backup RAM, reached via $FFFDAE
+constexpr uint32_t kMainStubs = 0x400;      // + 4 * vector: unexpected exceptions
+constexpr uint32_t kSubSsp = 0x5E80;
+constexpr uint32_t kCdStat = 0x5E80;        // CDBSTAT block (the stack grows down from here)
+constexpr uint32_t kVsyncFlag = 0x5EFE;
+constexpr uint32_t kSubInt2 = 0x180;        // level 2 wrapper: save, jsr int2, restore, rte
+constexpr uint32_t kSubRte = 0x190;
+constexpr uint32_t kSubBoot = 0x200;        // jsr init; enable interrupts; loop jsr main
+constexpr uint32_t kSubWaitVsync = 0x220;   // clear flag, wait until V-blank sets it
+constexpr uint32_t kSubStubs = 0x400;       // + 4 * vector: unexpected exceptions
+constexpr uint32_t kSetJmpTbl = 0x5F0A, kWaitVsync = 0x5F10, kBuram = 0x5F16, kCdBoot = 0x5F1C, kCdBios = 0x5F22;
+constexpr uint32_t kUserCall0 = 0x5F28, kErrSlots = 0x5F40, kLevelSlots = 0x5F70, kTrapSlots = 0x5FA0;
 
 std::string hex(uint32_t v, int digits = 6) {
     char b[16];
@@ -21,85 +57,1127 @@ std::string hex(uint32_t v, int digits = 6) {
     return b;
 }
 
+uint8_t bcd(uint32_t v) { return uint8_t((v / 10) << 4 | (v % 10)); }
+void put16(uint8_t* p, uint16_t v) { p[0] = uint8_t(v >> 8); p[1] = uint8_t(v); }
+void put32(uint8_t* p, uint32_t v) { put16(p, uint16_t(v >> 16)); put16(p + 2, uint16_t(v)); }
+uint16_t get16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
+uint32_t bcdTime(uint32_t lba) {  // absolute or relative frame count -> mm ss ff 00
+    return uint32_t(bcd(lba / 75 / 60)) << 24 | uint32_t(bcd(lba / 75 % 60)) << 16 | uint32_t(bcd(lba % 75)) << 8;
+}
+
+const char* cdbiosName(int fn) {
+    switch (fn) {
+        case 0x02: return "MSCSTOP";
+        case 0x03: return "MSCPAUSEON";
+        case 0x04: return "MSCPAUSEOFF";
+        case 0x08: return "ROMPAUSEON";
+        case 0x09: return "ROMPAUSEOFF";
+        case 0x10: return "DRVINIT";
+        case 0x11: return "MSCPLAY";
+        case 0x12: return "MSCPLAY1";
+        case 0x13: return "MSCPLAYR";
+        case 0x17: return "ROMREAD";
+        case 0x18: return "ROMSEEK";
+        case 0x20: return "ROMREADN";
+        case 0x21: return "ROMREADE";
+        case 0x80: return "CDBCHK";
+        case 0x81: return "CDBSTAT";
+        case 0x83: return "CDBTOCREAD";
+        case 0x84: return "CDBPAUSE";
+        case 0x85: return "FDRSET";
+        case 0x86: return "FDRCHG";
+        case 0x87: return "CDCSTART";
+        case 0x88: return "CDCSTARTP";
+        case 0x89: return "CDCSTOP";
+        case 0x8A: return "CDCSTAT";
+        case 0x8B: return "CDCREAD";
+        case 0x8C: return "CDCTRN";
+        case 0x8D: return "CDCACK";
+        case 0x95: return "LEDSET";
+        default: return "?";
+    }
+}
+
+const char* vectorName(int v) {
+    switch (v) {
+        case 2: return "bus error";
+        case 3: return "address error";
+        case 4: return "illegal instruction";
+        case 5: return "divide by zero";
+        case 6: return "CHK";
+        case 7: return "TRAPV";
+        case 8: return "privilege violation";
+        case 9: return "trace";
+        case 10: return "line A opcode";
+        case 11: return "line F opcode";
+        case 24: return "spurious interrupt";
+        default: break;
+    }
+    if (v >= 25 && v <= 31) return "interrupt";
+    if (v >= 32 && v <= 47) return "TRAP";
+    return "exception";
+}
+
+const char* errSlotName(uint32_t a) {
+    static const char* names[] = {"_ADRERR", "_CODERR", "_DEVERR", "_CHKERR", "_TRAPERR",
+                                  "_SPVERR", "_TRACE", "_NOCOD0", "_NOCOD1"};
+    uint32_t i = (a - kErrSlots) / 6;
+    return i < 9 ? names[i] : "?";
+}
+
 }  // namespace
 
-// Memory shared by both CPUs, plus one bus per CPU.
 struct SegaCd::Impl {
+    // ---------------------------------------------------------------- state
+    const Disc* disc = nullptr;
+    IsoVolume iso;
+    bool haveIso = false;
+
+    std::vector<uint8_t> mainRom = std::vector<uint8_t>(0x20000);
     std::vector<uint8_t> mainRam = std::vector<uint8_t>(kMainRamSize);
     std::vector<uint8_t> prgRam = std::vector<uint8_t>(kPrgRamSize);
     std::vector<uint8_t> wordRam = std::vector<uint8_t>(kWordRamSize);
-    uint8_t gateArray[0x40] = {};  // communication registers, plain storage for now
+    std::vector<uint8_t> z80Ram = std::vector<uint8_t>(0x2000);
+    std::vector<uint8_t> pcmRam = std::vector<uint8_t>(0x10000);
+    std::vector<uint8_t> backupRam = std::vector<uint8_t>(0x2000);
+    Vdp vdp;
 
-    struct CpuBus : Bus {
+    struct GateArray {
+        bool ifl2 = false;
+        uint8_t resetReg = 0x01;   // SRES = 1 (sub running), SBRQ = 0
+        uint8_t wp = 0;            // PRG-RAM write protect
+        uint8_t bank = 0;          // PRG-RAM bank seen by the main CPU at $020000
+        bool ret = true;           // 2M mode: Word RAM belongs to the main CPU
+        bool dmna = false;
+        bool mode1m = false;
+        uint8_t pm = 0;
+        uint8_t dd = 0;            // CDC transfer destination
+        bool edt = false, dsr = false;
+        uint8_t cdcRegAddr = 0;
+        uint16_t dmaAddr = 0;
+        uint16_t hintVector = 0xFD0C;
+        uint8_t mainFlag = 0, subFlag = 0;
+        uint8_t comCmd[16] = {};
+        uint8_t comStat[16] = {};
+        uint8_t timer = 0;
+        uint8_t intMask = 0x04;    // level 2 enabled, as the BIOS leaves it
+        uint8_t led = 0;
+        uint8_t fontColor = 0;
+        uint16_t fontBits = 0;
+        uint64_t stopwatchBase = 0;
+        uint8_t other[0x200] = {};
+    } ga;
+    uint8_t subPending = 0;        // bit n: level n interrupt pending
+    uint64_t timerPeriod = 0, timerNext = 0;
+
+    struct Cdc {
+        bool reading = false;
+        uint32_t lba = 0, remaining = 0, lastLba = 0xFFFFFFFF;
+        uint64_t readyAt = 0;
+        bool bufValid = false;
+        uint8_t buf[2048] = {};
+        uint8_t header[4] = {};
+        uint32_t hostPos = 0;
+    } cdc;
+
+    struct Cdda {
+        bool playing = false, paused = false;
+        int track = 0;
+        int fn = 0;                // MSCPLAY / MSCPLAY1 / MSCPLAYR
+        uint32_t startLba = 0, endLba = 0, trackStart = 0;
+        uint32_t pos = 0;          // position when (re)started or paused
+        uint64_t since = 0;        // sub time of that position
+    } cdda;
+
+    struct BramFile {
+        uint8_t name[11];
+        uint8_t flag;
+        uint16_t blocks;
+        std::vector<uint8_t> data;
+    };
+    std::vector<BramFile> bramFiles;
+
+    bool z80BusReq = false;
+    uint8_t ioData[3] = {}, ioCtrl[3] = {};
+    uint8_t pcmBank = 0, pcmChannel = 0;
+    uint8_t pcmRegs[8][8] = {};
+    uint64_t ymWrites = 0, psgWrites = 0;
+
+    // Scheduling.
+    uint64_t mainTime = 0, subTime = 0;
+    uint64_t lineStartMain = 0;
+    uint64_t vintAt = 0;
+    bool vintArmed = false;
+    bool mainYield = false;
+    uint32_t frame = 0;
+    int line = 0;
+    bool lastDisplay = false;
+
+    // Reporting.
+    RunReport rep;
+    std::array<uint32_t, 16> ring[2] = {};
+    size_t ringPos[2] = {};
+    std::set<uint32_t> seen[2];
+    std::set<std::string> onceEvents;
+
+    struct CpuBus final : Bus {
         Impl* m = nullptr;
         bool isMain = true;
-        CpuProbe* probe = nullptr;
-        std::set<uint32_t> seen;
-        bool fault = false;
-
-        // Returns a pointer into emulated memory, or nullptr for unemulated space.
-        uint8_t* map(uint32_t a) {
-            if (isMain) {
-                if (a >= kMainRam) return &m->mainRam[a - kMainRam];
-                if (a >= 0x020000 && a < 0x040000) {  // PRG-RAM window, bank from $A12003 bits 6-7
-                    uint32_t bank = (m->gateArray[3] >> 6) & 3;
-                    return &m->prgRam[bank * 0x20000 + (a - 0x020000)];
-                }
-                if (a >= 0x200000 && a < 0x240000) return &m->wordRam[a - 0x200000];
-                if (a >= 0xA12000 && a < 0xA12040) return &m->gateArray[a - 0xA12000];
-            } else {
-                if (a < kPrgRamSize) return &m->prgRam[a];
-                if (a >= 0x080000 && a < 0x0C0000) return &m->wordRam[a - 0x080000];
-                if (a >= 0xFF8000 && a < 0xFF8040) return &m->gateArray[a - 0xFF8000];
-            }
-            return nullptr;
-        }
-
-        void unmapped(uint32_t a) {
-            if (probe && seen.insert(a).second && probe->unmapped.size() < 8) probe->unmapped.push_back(hex(a));
-            fault = true;
-        }
-
-        uint8_t read8(uint32_t a) override {
-            if (uint8_t* p = map(a)) return *p;
-            unmapped(a);
-            return 0;
-        }
-        uint16_t read16(uint32_t a) override {
-            a &= ~1u;
-            uint8_t* p = map(a);
-            if (!p) { unmapped(a); return 0; }
-            return uint16_t(p[0] << 8 | map(a + 1)[0]);
-        }
-        void write8(uint32_t a, uint8_t v) override {
-            if (uint8_t* p = map(a)) *p = v;
-            else unmapped(a);
-        }
-        void write16(uint32_t a, uint16_t v) override {
-            a &= ~1u;
-            uint8_t* p = map(a);
-            if (!p) { unmapped(a); return; }
-            p[0] = uint8_t(v >> 8);
-            map(a + 1)[0] = uint8_t(v);
-        }
+        uint8_t read8(uint32_t a) override { return isMain ? m->mainRead8(a) : m->subRead8(a); }
+        uint16_t read16(uint32_t a) override { return isMain ? m->mainRead16(a) : m->subRead16(a); }
+        void write8(uint32_t a, uint8_t v) override { isMain ? m->mainWrite8(a, v) : m->subWrite8(a, v); }
+        void write16(uint32_t a, uint16_t v) override { isMain ? m->mainWrite16(a, v) : m->subWrite16(a, v); }
+        uint16_t peek16(uint32_t a) override { return isMain ? m->mainPeek16(a) : m->subPeek16(a); }
+        void interruptAcknowledged(int level) override { isMain ? m->mainAck(level) : m->subAck(level); }
     };
-
     CpuBus mainBus, subBus;
     Cpu mainCpu{mainBus}, subCpu{subBus};
 
     Impl() {
         mainBus.m = this; mainBus.isMain = true;
         subBus.m = this; subBus.isMain = false;
+        vdp.dmaRead = [this](uint32_t a) { return mainPeek16(a); };
+    }
+
+    // ---------------------------------------------------------------- reporting helpers
+    void event(const char* fmt, ...) {
+        if (rep.events.size() >= 80) return;
+        char b[160];
+        va_list ap;
+        va_start(ap, fmt);
+        std::vsnprintf(b, sizeof b, fmt, ap);
+        va_end(ap);
+        char line[200];
+        std::snprintf(line, sizeof line, "f%-5u %s", frame, b);
+        rep.events.push_back(line);
+    }
+    // Logs an event only the first time this key is seen.
+    bool firstTime(const std::string& key) { return onceEvents.insert(key).second; }
+
+    void unmapped(bool isMain, uint32_t a, bool write) {
+        CpuReport& c = isMain ? rep.main : rep.sub;
+        if (!seen[isMain ? 0 : 1].insert(a).second || c.unmapped.size() >= 8) return;
+        uint32_t pc = isMain ? mainCpu.getPC0() : subCpu.getPC0();
+        c.unmapped.push_back(hex(a) + (write ? " write" : " read") + " at pc " + hex(pc));
+    }
+
+    void stop(bool isMain, const std::string& why) {
+        CpuReport& c = isMain ? rep.main : rep.sub;
+        if (c.stopped) return;
+        c.stopped = true;
+        c.state = why;
+        event("%s CPU stopped: %s", isMain ? "main" : "sub", why.c_str());
+    }
+
+    // ---------------------------------------------------------------- interrupts
+    void updateMainIpl() { mainCpu.setIPL(uint8_t(vdp.irqLevel())); }
+    void updateSubIpl() {
+        uint8_t p = subPending & ga.intMask & 0x7E;
+        int level = 0;
+        for (int l = 6; l >= 1; --l)
+            if (p & (1 << l)) { level = l; break; }
+        subCpu.setIPL(uint8_t(level));
+    }
+    void mainAck(int level) {
+        vdp.acknowledge(level);
+        updateMainIpl();
+    }
+    void subAck(int level) {
+        subPending &= uint8_t(~(1 << level));
+        if (level == 2) ga.ifl2 = false;
+        updateSubIpl();
+    }
+
+    // ---------------------------------------------------------------- main CPU memory
+    uint8_t* prgWindow(uint32_t a) { return &prgRam[(ga.bank * 0x20000u + (a - 0x020000)) & (kPrgRamSize - 1)]; }
+
+    uint16_t mainPeek16(uint32_t a) {
+        a &= 0xFFFFFE;
+        if (a < 0x020000) {
+            if (a == 0x70) return 0xFFFF;              // level 4 vector high word
+            if (a == 0x72) return ga.hintVector;       // ... low word comes from the gate array
+            return get16(&mainRom[a]);
+        }
+        if (a < 0x040000) return get16(prgWindow(a));
+        if (a >= 0x200000 && a < 0x240000) return get16(&wordRam[a - 0x200000]);
+        if (a >= 0xE00000) return get16(&mainRam[a & 0xFFFF]);
+        return 0;
+    }
+
+    uint8_t ioRead8(uint32_t a) {
+        int r = (a >> 1) & 0xF;
+        if (r == 0) return 0x80;  // overseas, NTSC, Mega CD attached
+        if (r >= 1 && r <= 3) {
+            int p = r - 1;
+            uint8_t in = 0x7F;  // nothing pressed / nothing connected
+            if (p == 0) {
+                bool th = (ioCtrl[0] & 0x40) ? (ioData[0] & 0x40) : true;
+                in = th ? 0x7F : 0x33;  // 3-button pad, no buttons held
+            }
+            return uint8_t((ioData[p] & ioCtrl[p] & 0x7F) | (in & ~ioCtrl[p] & 0x7F) | (ioData[p] & 0x80));
+        }
+        if (r >= 4 && r <= 6) return ioCtrl[r - 4];
+        return 0;
+    }
+    void ioWrite8(uint32_t a, uint8_t v) {
+        int r = (a >> 1) & 0xF;
+        if (r >= 1 && r <= 3) ioData[r - 1] = v;
+        else if (r >= 4 && r <= 6) ioCtrl[r - 4] = v;
+    }
+
+    uint8_t z80Read8(uint32_t a) {
+        uint32_t o = a & 0xFFFF;
+        if (o < 0x4000) return z80Ram[o & 0x1FFF];
+        if (o < 0x6000) return 0;  // YM2612 status: never busy
+        return 0xFF;
+    }
+    void z80Write8(uint32_t a, uint8_t v) {
+        uint32_t o = a & 0xFFFF;
+        if (o < 0x4000) z80Ram[o & 0x1FFF] = v;
+        else if (o < 0x6000) ++ymWrites;  // FM is written by the main CPU; not played yet
+    }
+
+    uint16_t hostWord(bool isMain) {
+        if (ga.dd != (isMain ? 2 : 3) || !ga.dsr || !cdc.bufValid || cdc.hostPos >= 2048) return 0;
+        uint16_t w = get16(&cdc.buf[cdc.hostPos]);
+        cdc.hostPos += 2;
+        if (cdc.hostPos >= 2048) ga.edt = true;
+        return w;
+    }
+
+    uint16_t stopwatch() const { return uint16_t(((subTime - ga.stopwatchBase) / kTimerTick) & 0xFFF); }
+
+    uint8_t mainGaRead8(uint32_t o) {
+        switch (o) {
+            case 0x00: return uint8_t((ga.intMask & 0x04 ? 0x80 : 0) | (ga.ifl2 ? 1 : 0));
+            case 0x01: return ga.resetReg;
+            case 0x02: return ga.wp;
+            case 0x03: return uint8_t(ga.bank << 6 | (ga.mode1m ? 4 : 0) | (ga.dmna ? 2 : 0) | (ga.ret ? 1 : 0));
+            case 0x04: return uint8_t((ga.edt ? 0x80 : 0) | (ga.dsr ? 0x40 : 0) | ga.dd);
+            case 0x06: return uint8_t(ga.hintVector >> 8);
+            case 0x07: return uint8_t(ga.hintVector);
+            case 0x0C: return uint8_t(stopwatch() >> 8);
+            case 0x0D: return uint8_t(stopwatch());
+            case 0x0E: return ga.mainFlag;
+            case 0x0F: return ga.subFlag;
+            default: break;
+        }
+        if (o >= 0x10 && o < 0x20) return ga.comCmd[o - 0x10];
+        if (o >= 0x20 && o < 0x30) return ga.comStat[o - 0x20];
+        return 0;
+    }
+    void mainGaWrite8(uint32_t o, uint8_t v) {
+        switch (o) {
+            case 0x00:
+                if ((v & 1) && (ga.intMask & 0x04)) {
+                    if (firstTime("ifl2")) event("main raised the sub CPU's level 2 interrupt");
+                    ga.ifl2 = true;
+                    subPending |= 0x04;
+                    updateSubIpl();
+                    mainYield = true;  // let the sub answer right away, as it would on hardware
+                }
+                return;
+            case 0x01: ga.resetReg = v & 3; return;
+            case 0x02: ga.wp = v; return;
+            case 0x03:
+                ga.bank = uint8_t(v >> 6);
+                if (!ga.mode1m && (v & 2)) { ga.dmna = true; ga.ret = false; }  // Word RAM to the sub
+                return;
+            case 0x06: ga.hintVector = uint16_t((ga.hintVector & 0x00FF) | v << 8); return;
+            case 0x07: ga.hintVector = uint16_t((ga.hintVector & 0xFF00) | v); return;
+            case 0x0E: case 0x0F: ga.mainFlag = v; return;  // the low byte strobe is ignored
+            default: break;
+        }
+        if (o >= 0x10 && o < 0x20) ga.comCmd[o - 0x10] = v;
+    }
+
+    uint16_t mainRead16(uint32_t a) {
+        a &= 0xFFFFFE;
+        if (a < 0x040000 || (a >= 0x200000 && a < 0x240000) || a >= 0xE00000) return mainPeek16(a);
+        if (a >= 0xC00000 && a < 0xC00020) {
+            uint32_t o = a & 0x1F;
+            if (o < 4) return vdp.readData();
+            if (o < 8) return vdp.readControl();
+            if (o < 0x10) return vdp.hvCounter(int(mainTime - lineStartMain), int(kMainPerLine));
+            return 0;
+        }
+        if (a >= 0xA12000 && a < 0xA12040) {
+            uint32_t o = a & 0x3F;
+            if (o == 0x08) return hostWord(true);
+            return uint16_t(mainGaRead8(o) << 8 | mainGaRead8(o + 1));
+        }
+        if (a >= 0xA00000 && a < 0xA10000) { uint8_t b = z80Read8(a); return uint16_t(b << 8 | b); }
+        if (a >= 0xA10000 && a < 0xA10020) { uint8_t b = ioRead8(a | 1); return uint16_t(b << 8 | b); }
+        if (a == 0xA11100) return z80BusReq ? 0x0000 : 0x0100;
+        if (a == 0xA11200 || (a >= 0xA13000 && a < 0xA13100) || (a >= 0xA14000 && a < 0xA14004)) return 0;
+        unmapped(true, a, false);
+        return 0;
+    }
+    uint8_t mainRead8(uint32_t a) {
+        if (a >= 0xC00000 && a < 0xC00020) {
+            uint32_t o = a & 0x1F;
+            if (o >= 0x10) return 0xFF;
+            uint16_t w = mainRead16(a);
+            return (a & 1) ? uint8_t(w) : uint8_t(w >> 8);
+        }
+        if (a >= 0xA12000 && a < 0xA12040) return mainGaRead8(a & 0x3F);
+        if (a >= 0xA00000 && a < 0xA10000) return z80Read8(a);
+        if (a >= 0xA10000 && a < 0xA10020) return ioRead8(a);
+        if (a == 0xA11100) return z80BusReq ? 0 : 1;
+        if (a == 0xA11101 || a == 0xA11200 || a == 0xA11201) return 0;
+        uint16_t w = mainRead16(a);
+        return (a & 1) ? uint8_t(w) : uint8_t(w >> 8);
+    }
+
+    void mainWrite16(uint32_t a, uint16_t v) {
+        a &= 0xFFFFFE;
+        if (a < 0x020000) return;  // ROM
+        if (a < 0x040000) { put16(prgWindow(a), v); return; }
+        if (a >= 0x200000 && a < 0x240000) { put16(&wordRam[a - 0x200000], v); return; }
+        if (a >= 0xE00000) { put16(&mainRam[a & 0xFFFF], v); return; }
+        if (a >= 0xC00000 && a < 0xC00020) {
+            uint32_t o = a & 0x1F;
+            if (o < 4) vdp.writeData(v);
+            else if (o < 8) { vdp.writeControl(v); updateMainIpl(); }
+            else if (o >= 0x10) ++psgWrites;
+            return;
+        }
+        if (a >= 0xA12000 && a < 0xA12040) {
+            uint32_t o = a & 0x3F;
+            if (o == 0x0E) { ga.mainFlag = uint8_t(v >> 8); return; }
+            mainGaWrite8(o, uint8_t(v >> 8));
+            mainGaWrite8(o + 1, uint8_t(v));
+            return;
+        }
+        if (a >= 0xA00000 && a < 0xA10000) { z80Write8(a, uint8_t(v >> 8)); return; }
+        if (a >= 0xA10000 && a < 0xA10020) { ioWrite8(a | 1, uint8_t(v)); return; }
+        if (a == 0xA11100) { z80BusReq = v & 0x100; return; }
+        if (a == 0xA11200 || (a >= 0xA13000 && a < 0xA13100) || (a >= 0xA14000 && a < 0xA14004)) return;
+        unmapped(true, a, true);
+    }
+    void mainWrite8(uint32_t a, uint8_t v) {
+        if (a >= 0xC00000 && a < 0xC00020) {
+            uint32_t o = a & 0x1F;
+            if (o >= 0x10) { ++psgWrites; return; }
+            mainWrite16(a, uint16_t(v << 8 | v));
+            return;
+        }
+        if (a >= 0xA12000 && a < 0xA12040) { mainGaWrite8(a & 0x3F, v); return; }
+        if (a >= 0xA00000 && a < 0xA10000) { z80Write8(a, v); return; }
+        if (a >= 0xA10000 && a < 0xA10020) { ioWrite8(a, v); return; }
+        if (a == 0xA11100) { z80BusReq = v & 1; return; }
+        if (a == 0xA11101 || a == 0xA11200 || a == 0xA11201) return;
+        if (a < 0x020000) return;
+        if (a < 0x040000) { *prgWindow(a) = v; return; }
+        if (a >= 0x200000 && a < 0x240000) { wordRam[a - 0x200000] = v; return; }
+        if (a >= 0xE00000) { mainRam[a & 0xFFFF] = v; return; }
+        if ((a >= 0xA13000 && a < 0xA13100) || (a >= 0xA14000 && a < 0xA14004)) return;
+        unmapped(true, a, true);
+    }
+
+    // ---------------------------------------------------------------- sub CPU memory
+    uint16_t subPeek16(uint32_t a) {
+        a &= 0xFFFFFE;
+        if (a < kPrgRamSize) return get16(&prgRam[a]);
+        if (a >= 0x080000 && a < 0x0C0000) return get16(&wordRam[a - 0x080000]);
+        return 0;
+    }
+
+    uint8_t pcmRead8(uint32_t a) {
+        uint32_t i = (a >> 1) & 0x1FFF;
+        if (i >= 0x1000) return pcmRam[pcmBank * 0x1000u + (i & 0xFFF)];
+        return 0;  // channel address counters: playback is not emulated yet
+    }
+    void pcmWrite8(uint32_t a, uint8_t v) {
+        uint32_t i = (a >> 1) & 0x1FFF;
+        if (i >= 0x1000) { pcmRam[pcmBank * 0x1000u + (i & 0xFFF)] = v; return; }
+        i &= 0x1F;
+        if (i == 7) {
+            if (v & 0x40) pcmChannel = v & 7;
+            else pcmBank = v & 0x0F;
+        } else if (i < 7) {
+            pcmRegs[pcmChannel][i] = v;
+        }
+    }
+
+    uint8_t subGaRead8(uint32_t o) {
+        switch (o) {
+            case 0x00: return ga.led;
+            case 0x01: return 0x01;
+            case 0x02: return ga.wp;
+            case 0x03: return uint8_t(ga.pm | (ga.mode1m ? 4 : 0) | (ga.dmna ? 2 : 0) | (ga.ret ? 1 : 0));
+            case 0x04: return uint8_t((ga.edt ? 0x80 : 0) | (ga.dsr ? 0x40 : 0) | ga.dd);
+            case 0x05: return ga.cdcRegAddr;
+            case 0x06: case 0x07: return 0;
+            case 0x0A: return uint8_t(ga.dmaAddr >> 8);
+            case 0x0B: return uint8_t(ga.dmaAddr);
+            case 0x0C: return uint8_t(stopwatch() >> 8);
+            case 0x0D: return uint8_t(stopwatch());
+            case 0x0E: return ga.mainFlag;
+            case 0x0F: return ga.subFlag;
+            case 0x30: return 0;
+            case 0x31: return ga.timer;
+            case 0x32: return 0;
+            case 0x33: return ga.intMask;
+            case 0x4C: return 0;
+            case 0x4D: return ga.fontColor;
+            case 0x4E: return uint8_t(ga.fontBits >> 8);
+            case 0x4F: return uint8_t(ga.fontBits);
+            default: break;
+        }
+        if (o >= 0x10 && o < 0x20) return ga.comCmd[o - 0x10];
+        if (o >= 0x20 && o < 0x30) return ga.comStat[o - 0x20];
+        if (o >= 0x50 && o < 0x58) {
+            // Font: each of 4 bits picks the high (1) or low (0) nibble of the color byte.
+            int w = int(o - 0x50) >> 1;
+            uint32_t bits = (ga.fontBits >> (12 - 4 * w)) & 0xF;
+            uint16_t data = 0;
+            for (int b = 3; b >= 0; --b)
+                data = uint16_t(data << 4 | ((bits >> b) & 1 ? ga.fontColor >> 4 : ga.fontColor & 0xF));
+            return (o & 1) ? uint8_t(data) : uint8_t(data >> 8);
+        }
+        return ga.other[o & 0x1FF];
+    }
+    void subMemoryMode(uint8_t v) {
+        ga.pm = v & 0x18;
+        bool m1 = v & 4;
+        if (m1 && !ga.mode1m && firstTime("1m")) event("sub switched Word RAM to 1M mode (not emulated)");
+        ga.mode1m = m1;
+        if (!ga.mode1m && (v & 1)) { ga.ret = true; ga.dmna = false; }  // Word RAM back to the main CPU
+    }
+    void setTimer(uint8_t v) {
+        ga.timer = v;
+        timerPeriod = v ? (uint64_t(v) + 1) * kTimerTick : 0;
+        timerNext = subTime + timerPeriod;
+    }
+    void setIntMask(uint8_t v) {
+        ga.intMask = v;
+        if (!(v & 0x02)) subPending &= uint8_t(~0x02);
+        updateSubIpl();
+    }
+    void setCdcMode(uint8_t v) {
+        ga.dd = v & 7;
+        ga.edt = ga.dsr = false;
+        ga.dmaAddr = 0;
+        cdc.hostPos = 0;
+    }
+    void subGaWrite8(uint32_t o, uint8_t v) {
+        switch (o) {
+            case 0x00: ga.led = v; return;
+            case 0x01: return;
+            case 0x02: case 0x03: subMemoryMode(v); return;
+            case 0x04: setCdcMode(v); return;
+            case 0x05: ga.cdcRegAddr = v & 0x1F; return;
+            case 0x06: case 0x07: return;
+            case 0x08: case 0x09: return;
+            case 0x0A: case 0x0B: ga.dmaAddr = uint16_t(v << 8 | v); return;
+            case 0x0C: case 0x0D: ga.stopwatchBase = subTime; return;
+            case 0x0E: case 0x0F: ga.subFlag = v; return;
+            case 0x30: case 0x31: setTimer(v); return;
+            case 0x32: return;
+            case 0x33: setIntMask(v); return;
+            case 0x4C: case 0x4D: ga.fontColor = v; return;
+            case 0x4E: ga.fontBits = uint16_t((ga.fontBits & 0x00FF) | v << 8); return;
+            case 0x4F: ga.fontBits = uint16_t((ga.fontBits & 0xFF00) | v); return;
+            default: break;
+        }
+        if (o >= 0x10 && o < 0x20) return;  // main CPU's command words: read-only here
+        if (o >= 0x20 && o < 0x30) { ga.comStat[o - 0x20] = v; return; }
+        ga.other[o & 0x1FF] = v;
+    }
+
+    uint16_t subRead16(uint32_t a) {
+        a &= 0xFFFFFE;
+        if (a < kPrgRamSize || (a >= 0x080000 && a < 0x0C0000)) return subPeek16(a);
+        if (a >= 0xFF8000) {
+            uint32_t o = a & 0x1FF;
+            if (o == 0x08) return hostWord(false);
+            return uint16_t(subGaRead8(o) << 8 | subGaRead8(o + 1));
+        }
+        if (a >= 0xFF0000) return pcmRead8(a | 1);
+        if (a >= 0xFE0000 && a < 0xFF0000) return backupRam[(a >> 1) & 0x1FFF];
+        unmapped(false, a, false);
+        return 0;
+    }
+    uint8_t subRead8(uint32_t a) {
+        if (a < kPrgRamSize) return prgRam[a];
+        if (a >= 0x080000 && a < 0x0C0000) return wordRam[a - 0x080000];
+        if (a >= 0xFF8000) return subGaRead8(a & 0x1FF);
+        if (a >= 0xFF0000) return (a & 1) ? pcmRead8(a) : 0;
+        if (a >= 0xFE0000) return (a & 1) ? backupRam[(a >> 1) & 0x1FFF] : 0;
+        unmapped(false, a, false);
+        return 0;
+    }
+    void subWrite16(uint32_t a, uint16_t v) {
+        a &= 0xFFFFFE;
+        if (a < kPrgRamSize) { put16(&prgRam[a], v); return; }
+        if (a >= 0x080000 && a < 0x0C0000) { put16(&wordRam[a - 0x080000], v); return; }
+        if (a >= 0xFF8000) {
+            uint32_t o = a & 0x1FF;
+            switch (o) {
+                case 0x02: subMemoryMode(uint8_t(v)); return;
+                case 0x04: setCdcMode(uint8_t(v >> 8)); ga.cdcRegAddr = v & 0x1F; return;
+                case 0x0A: ga.dmaAddr = v; return;
+                case 0x0E: ga.subFlag = uint8_t(v); return;
+                case 0x30: setTimer(uint8_t(v)); return;
+                case 0x32: setIntMask(uint8_t(v)); return;
+                case 0x4C: ga.fontColor = uint8_t(v); return;
+                case 0x4E: ga.fontBits = v; return;
+                default:
+                    subGaWrite8(o, uint8_t(v >> 8));
+                    subGaWrite8(o + 1, uint8_t(v));
+                    return;
+            }
+        }
+        if (a >= 0xFF0000) { pcmWrite8(a | 1, uint8_t(v)); return; }
+        if (a >= 0xFE0000) { backupRam[(a >> 1) & 0x1FFF] = uint8_t(v); return; }
+        unmapped(false, a, true);
+    }
+    void subWrite8(uint32_t a, uint8_t v) {
+        if (a < kPrgRamSize) { prgRam[a] = v; return; }
+        if (a >= 0x080000 && a < 0x0C0000) { wordRam[a - 0x080000] = v; return; }
+        if (a >= 0xFF8000) { subGaWrite8(a & 0x1FF, v); return; }
+        if (a >= 0xFF0000) { if (a & 1) pcmWrite8(a, v); return; }
+        if (a >= 0xFE0000) { if (a & 1) backupRam[(a >> 1) & 0x1FFF] = v; return; }
+        unmapped(false, a, true);
+    }
+
+    uint32_t subLong(uint32_t a) { return uint32_t(subRead16(a)) << 16 | subRead16(a + 2); }
+
+    // ---------------------------------------------------------------- stand-in BIOS: build
+    void buildBios(const uint32_t sp[4]) {
+        std::fill(mainRom.begin(), mainRom.end(), 0);
+        uint8_t* r = mainRom.data();
+        put32(r + 0, kMainSsp);
+        put32(r + 4, 0xFF0000);
+        for (int v = 2; v < 64; ++v) {
+            put32(r + 4 * v, kMainStubs + 4 * v);
+            put16(r + kMainStubs + 4 * v, 0x4E75);
+        }
+        put32(r + 0x68, 0xFFFD12);  // level 2 -> RAM jump slot
+        put32(r + 0x78, 0xFFFD06);  // level 6 (V-int) -> RAM jump slot; level 4 comes from $A12006
+        put16(r + kMainRte, 0x4E73);
+        for (uint32_t a : {kMainLicense, kMainSetVint, kMainRestart, kMainBuram}) put16(r + a, 0x4E75);
+        for (uint32_t s = 0xFD06; s < 0xFD7E; s += 6) {
+            put16(&mainRam[s], 0x4EF9);
+            put32(&mainRam[s + 2], kMainRte);
+        }
+        put16(&mainRam[0xFDAE], 0x4EF9);
+        put32(&mainRam[0xFDB0], kMainBuram);
+
+        uint8_t* p = prgRam.data();
+        std::fill(p, p + kSpLoad, 0);
+        put32(p + 0, kSubSsp);
+        put32(p + 4, kSubBoot);
+        for (int v = 2; v < 64; ++v) {
+            put32(p + 4 * v, kSubStubs + 4 * v);
+            put16(p + kSubStubs + 4 * v, 0x4E75);
+        }
+        for (int lv = 1; lv <= 7; ++lv) put32(p + 4 * (24 + lv), kLevelSlots + 6 * lv);
+        for (int t = 0; t < 16; ++t) put32(p + 4 * (32 + t), kTrapSlots + 6 * t);
+        auto slot = [&](uint32_t at, uint32_t to) { put16(p + at, 0x4EF9); put32(p + at + 2, to); };
+        for (int lv = 1; lv <= 7; ++lv) slot(kLevelSlots + 6 * lv, lv == 2 ? kSubInt2 : kSubRte);
+        for (int t = 0; t < 16; ++t) slot(kTrapSlots + 6 * t, kSubStubs + 4 * (32 + t));
+        for (int i = 0; i < 4; ++i) slot(kUserCall0 + 6 * i, sp[i]);
+        slot(kWaitVsync, kSubWaitVsync);
+        for (uint32_t a : {kSetJmpTbl, kBuram, kCdBoot, kCdBios}) put16(p + a, 0x4E75);
+        // Level 2: movem.l d0-d7/a0-a6,-(sp); jsr int2; movem.l (sp)+,d0-d7/a0-a6; rte
+        const uint16_t wrap[] = {0x48E7, 0xFFFE, 0x4EB9, uint16_t(sp[2] >> 16), uint16_t(sp[2]), 0x4CDF, 0x7FFF, 0x4E73};
+        for (size_t i = 0; i < 8; ++i) put16(p + kSubInt2 + 2 * i, wrap[i]);
+        put16(p + kSubRte, 0x4E73);
+        // Boot: jsr init; move #$2000,sr; loop: jsr main; bra.s loop
+        const uint16_t boot[] = {0x4EB9, uint16_t(sp[0] >> 16), uint16_t(sp[0]), 0x46FC, 0x2000,
+                                 0x4EB9, uint16_t(sp[1] >> 16), uint16_t(sp[1]), 0x60F8};
+        for (size_t i = 0; i < 9; ++i) put16(p + kSubBoot + 2 * i, boot[i]);
+        // _WAITVSYNC: clr.b flag.w; wait: tst.b flag.w; beq.s wait; rts
+        const uint16_t wv[] = {0x4238, uint16_t(kVsyncFlag), 0x4A38, uint16_t(kVsyncFlag), 0x67FA, 0x4E75};
+        for (size_t i = 0; i < 6; ++i) put16(p + kSubWaitVsync + 2 * i, wv[i]);
+    }
+
+    // ---------------------------------------------------------------- stand-in BIOS: main side
+    // Returns true if the PC was handled (the CPU should not execute an instruction this step).
+    bool mainBios(uint32_t pc) {
+        if (pc == kMainRte) return false;
+        switch (pc) {
+            case kMainLicense:
+                if (firstTime("364")) event("main: BIOS licence screen call ($364), skipped");
+                mainCpu.rts();
+                return true;
+            case kMainSetVint: {
+                uint32_t h = mainCpu.getA(1) & 0xFFFFFF;
+                put32(&mainRam[0xFD08], h);
+                event("main: V-int handler set to %s", hex(h).c_str());
+                mainCpu.rts();
+                return true;
+            }
+            case kMainRestart:
+                stop(true, "game returned to the BIOS menu (jmp $28C)");
+                return true;
+            case kMainBuram: {
+                // Main-side backup RAM drives the RAM cartridge: report that there is none.
+                uint32_t fn = mainCpu.getD(0) & 0xFFFF;
+                if (firstTime("mainburam")) event("main: RAM cartridge check, answered: none");
+                mainCpu.setD(0, fn == 0 ? 0 : 0xFFFF);
+                mainCpu.setD(1, fn == 0 ? 0 : 0xFFFF);
+                mainCpu.setCarry(true);
+                mainCpu.rts();
+                return true;
+            }
+            default: break;
+        }
+        if (pc >= kMainStubs + 8 && pc < kMainStubs + 0x100 && (pc & 3) == 0) {
+            int v = int((pc - kMainStubs) / 4);
+            // Exception frame: SR, then the PC the exception was taken at (or after).
+            uint32_t sp = mainCpu.getSP();
+            uint32_t at = uint32_t(mainPeek16(sp + 2)) << 16 | mainPeek16(sp + 4);
+            stop(true, std::string(vectorName(v)) + " (vector " + std::to_string(v) + ") near " + hex(at & 0xFFFFFF));
+            return true;
+        }
+        stop(true, "jumped into BIOS ROM at " + hex(pc) + " (no stand-in)");
+        return true;
+    }
+
+    // ---------------------------------------------------------------- stand-in BIOS: sub side
+    bool subBios(uint32_t pc) {
+        switch (pc) {
+            case kSetJmpTbl: subCpu.rts(); return true;
+            case kBuram: buram(); subCpu.rts(); return true;
+            case kCdBios: cdbios(); subCpu.rts(); return true;
+            case kCdBoot: stop(false, "called _CDBOOT ($5F1C), not emulated"); return true;
+            default: break;
+        }
+        if (pc >= kErrSlots && pc < kLevelSlots && (pc - kErrSlots) % 6 == 0) {
+            stop(false, std::string("BIOS error handler ") + errSlotName(pc));
+            return true;
+        }
+        if (pc >= kSubStubs + 8 && pc < kSubStubs + 0x100 && (pc & 3) == 0) {
+            int v = int((pc - kSubStubs) / 4);
+            uint32_t at = subLong(subCpu.getSP() + 2);  // exception frame: SR, then the PC
+            stop(false, std::string(vectorName(v)) + " (vector " + std::to_string(v) + ") near " + hex(at & 0xFFFFFF));
+            return true;
+        }
+        // Our own stub code and the jump slots run as normal 68000 code.
+        if ((pc >= kSubInt2 && pc < kSubRte + 2) || (pc >= kSubBoot && pc < kSubBoot + 0x12) ||
+            (pc >= kSubWaitVsync && pc < kSubWaitVsync + 0x0C) || (pc >= kSetJmpTbl && pc < 0x6000))
+            return false;
+        stop(false, "jumped into BIOS code at " + hex(pc) + " (no stand-in)");
+        return true;
+    }
+
+    // CD drive position of CD audio now.
+    uint32_t cddaPos() const {
+        if (!cdda.playing || cdda.paused) return cdda.pos;
+        return cdda.pos + uint32_t((subTime - cdda.since) / kSectorCycles);
+    }
+    void cddaUpdate() {
+        if (!cdda.playing || cdda.paused) return;
+        uint32_t pos = cddaPos();
+        if (pos < cdda.endLba) return;
+        if (cdda.fn == 0x13) {  // repeat
+            cdda.pos = cdda.startLba;
+            cdda.since = subTime;
+        } else {
+            cdda.playing = false;
+            cdda.pos = cdda.endLba;
+            event("CD audio: track %d ended", cdda.track);
+        }
+    }
+
+    std::string fileAt(uint32_t lba) const {
+        if (!haveIso) return "?";
+        for (const IsoEntry& e : iso.entries)
+            if (!e.isDir && lba >= e.lba && lba < e.lba + std::max<uint32_t>(1, (e.size + 2047) / 2048))
+                return lba == e.lba ? e.path : e.path + "+" + std::to_string(lba - e.lba);
+        return "not a listed file";
+    }
+
+    void startRead(uint32_t lba, uint32_t count) {
+        bool cont = lba == cdc.lastLba + 1;
+        cdc.lba = lba;
+        cdc.remaining = count;
+        cdc.reading = count != 0;
+        cdc.bufValid = false;
+        cdc.readyAt = subTime + (cont ? 0 : kSeekCycles) + kSectorCycles;
+        ga.edt = ga.dsr = false;
+        ++rep.cdReads;
+        event("sub: CD read LBA %u, %u sectors (%s)", lba, count, fileAt(lba).c_str());
+    }
+
+    bool cdcLoad() {
+        if (cdc.bufValid) return true;
+        if (!cdc.reading || subTime < cdc.readyAt) return false;
+        if (!disc->readDataSector(cdc.lba, cdc.buf)) {
+            std::memset(cdc.buf, 0, sizeof cdc.buf);
+            if (firstTime("badlba")) event("sub: CD read past the data track (LBA %u)", cdc.lba);
+        }
+        uint32_t t = cdc.lba + 150;
+        cdc.header[0] = bcd(t / 75 / 60);
+        cdc.header[1] = bcd(t / 75 % 60);
+        cdc.header[2] = bcd(t % 75);
+        cdc.header[3] = 1;
+        cdc.bufValid = true;
+        cdc.hostPos = 0;
+        ++rep.sectorsRead;
+        return true;
+    }
+
+    void cdcTransfer() {
+        switch (ga.dd) {
+            case 2: case 3:  // host read through $A12008 / $FF8008
+                ga.dsr = true;
+                cdc.hostPos = 0;
+                return;
+            case 4: {  // PCM wave RAM (current bank)
+                uint32_t dst = (uint32_t(ga.dmaAddr) << 2) & 0xFFF;
+                for (int i = 0; i < 2048; ++i) pcmRam[pcmBank * 0x1000u + ((dst + i) & 0xFFF)] = cdc.buf[i];
+                ga.dmaAddr = uint16_t(ga.dmaAddr + 2048 / 4);
+                break;
+            }
+            case 5: {  // PRG-RAM
+                uint32_t dst = uint32_t(ga.dmaAddr) << 3;
+                for (int i = 0; i < 2048; ++i) prgRam[(dst + i) & (kPrgRamSize - 1)] = cdc.buf[i];
+                ga.dmaAddr = uint16_t(ga.dmaAddr + 2048 / 8);
+                break;
+            }
+            case 7: {  // Word RAM (2M)
+                uint32_t dst = uint32_t(ga.dmaAddr) << 3;
+                for (int i = 0; i < 2048; ++i) wordRam[(dst + i) & (kWordRamSize - 1)] = cdc.buf[i];
+                ga.dmaAddr = uint16_t(ga.dmaAddr + 2048 / 8);
+                break;
+            }
+            default:
+                if (firstTime("dd" + std::to_string(ga.dd))) event("sub: CDC destination %d not emulated", ga.dd);
+                break;
+        }
+        ga.dsr = false;
+        ga.edt = true;
+    }
+
+    void cdbios() {
+        int fn = int(subCpu.getD(0) & 0xFFFF);
+        ++rep.cdbiosCalls[fn];
+        uint32_t a0 = subCpu.getA(0), a1 = subCpu.getA(1);
+        bool carry = false;
+        switch (fn) {
+            case 0x02:  // MSCSTOP
+                cdda.playing = cdda.paused = false;
+                break;
+            case 0x03:  // MSCPAUSEON
+                if (cdda.playing && !cdda.paused) { cdda.pos = cddaPos(); cdda.paused = true; }
+                break;
+            case 0x04:  // MSCPAUSEOFF
+                if (cdda.playing && cdda.paused) { cdda.paused = false; cdda.since = subTime; }
+                break;
+            case 0x08: case 0x09: case 0x10: case 0x15: case 0x16: case 0x19:
+            case 0x80: case 0x84: case 0x85: case 0x86: case 0x95:
+                break;  // nothing to do for a stand-in drive
+            case 0x11: case 0x12: case 0x13: {  // MSCPLAY, MSCPLAY1, MSCPLAYR
+                int track = subRead16(a0);
+                const auto& tr = disc->tracks();
+                if (track >= 1 && track <= int(tr.size()) && tr[track - 1].mode == TrackMode::Audio) {
+                    cdda.playing = true;
+                    cdda.paused = false;
+                    cdda.track = track;
+                    cdda.fn = fn;
+                    cdda.trackStart = cdda.startLba = tr[track - 1].startLba;
+                    const Track& last = fn == 0x11 ? tr.back() : tr[track - 1];
+                    cdda.endLba = last.startLba + last.sectorCount;
+                    cdda.pos = cdda.startLba;
+                    cdda.since = subTime;
+                    event("sub: CD audio %s track %d", cdbiosName(fn), track);
+                } else {
+                    cdda.playing = false;
+                    event("sub: CD audio play of track %d, which is not audio", track);
+                }
+                break;
+            }
+            case 0x17: startRead(subLong(a0), 0xFFFFFFFF); break;  // ROMREAD
+            case 0x18: cdc.lba = subLong(a0); cdc.reading = false; cdc.bufValid = false; break;  // ROMSEEK
+            case 0x20: startRead(subLong(a0), subLong(a0 + 4)); break;  // ROMREADN
+            case 0x21: {  // ROMREADE
+                uint32_t s = subLong(a0), e = subLong(a0 + 4);
+                startRead(s, e >= s ? e - s : 0);
+                break;
+            }
+            case 0x81: {  // CDBSTAT
+                cddaUpdate();
+                uint8_t* st = &prgRam[kCdStat];
+                std::memset(st, 0, 0x20);
+                put32(st + 8, 0xFFFFFFFF);
+                put32(st + 12, 0xFFFFFFFF);
+                put16(st, 0x0500);
+                if (cdda.playing) {
+                    uint32_t pos = cddaPos();
+                    put16(st, cdda.paused ? 0x0500 : 0x0100);
+                    put32(st + 8, bcdTime(pos + 150));
+                    put32(st + 12, bcdTime(pos - cdda.trackStart));
+                }
+                subCpu.setA(0, kCdStat);
+                break;
+            }
+            case 0x87: case 0x88: cdc.reading = true; break;  // CDCSTART(P)
+            case 0x89: cdc.reading = false; cdc.bufValid = false; ga.edt = ga.dsr = false; break;  // CDCSTOP
+            case 0x8A: carry = !cdcLoad(); break;  // CDCSTAT
+            case 0x8B:  // CDCREAD
+                if (!cdcLoad()) { carry = true; break; }
+                subCpu.setD(0, uint32_t(cdc.header[0]) << 24 | uint32_t(cdc.header[1]) << 16 |
+                                   uint32_t(cdc.header[2]) << 8 | cdc.header[3]);
+                cdcTransfer();
+                break;
+            case 0x8C:  // CDCTRN: sector to a0, header to a1
+                if (!cdc.bufValid) { carry = true; break; }
+                for (uint32_t i = 0; i < 2048; ++i) subWrite8((a0 + i) & 0xFFFFFF, cdc.buf[i]);
+                for (uint32_t i = 0; i < 4; ++i) subWrite8((a1 + i) & 0xFFFFFF, cdc.header[i]);
+                subCpu.setA(0, a0 + 2048);
+                subCpu.setA(1, a1 + 4);
+                ga.edt = true;
+                break;
+            case 0x8D:  // CDCACK
+                if (cdc.bufValid) {
+                    cdc.bufValid = false;
+                    cdc.lastLba = cdc.lba++;
+                    cdc.readyAt = subTime + kSectorCycles;
+                    if (cdc.remaining != 0xFFFFFFFF && --cdc.remaining == 0) cdc.reading = false;
+                }
+                ga.edt = ga.dsr = false;
+                break;
+            default:
+                if (firstTime("cdbios" + std::to_string(fn))) event("sub: _CDBIOS $%02X (%s) not emulated", fn, cdbiosName(fn));
+                carry = true;
+                break;
+        }
+        if (fn != 0x8A && fn != 0x81 && fn != 0x8B && fn != 0x8C && fn != 0x8D && fn != 0x20 &&
+            firstTime("cdbios" + std::to_string(fn)))
+            event("sub: _CDBIOS $%02X (%s)", fn, cdbiosName(fn));
+        subCpu.setCarry(carry);
+    }
+
+    // Backup RAM (internal, 8 KB). Kept in memory only for now.
+    int bramFree() const {
+        int used = 3 + int((bramFiles.size() + 1) / 2);  // header blocks + directory entries
+        for (const BramFile& f : bramFiles) used += f.blocks;
+        return std::max(0, 128 - used);
+    }
+    int bramFind(uint32_t nameAddr) {
+        uint8_t n[11];
+        for (int i = 0; i < 11; ++i) n[i] = subRead8((nameAddr + i) & 0xFFFFFF);
+        for (size_t i = 0; i < bramFiles.size(); ++i)
+            if (std::memcmp(bramFiles[i].name, n, 11) == 0) return int(i);
+        return -1;
+    }
+    void buram() {
+        int fn = int(subCpu.getD(0) & 0xFFFF);
+        ++rep.buramCalls[fn];
+        uint32_t a0 = subCpu.getA(0), a1 = subCpu.getA(1);
+        bool carry = false;
+        switch (fn) {
+            case 0:  // BRMINIT: formatted, 8 KB
+                for (int i = 0; i < 12; ++i) subWrite8((a1 + i) & 0xFFFFFF, uint8_t("SEGA_CD_ROM"[i]));
+                subCpu.setD(0, 1);
+                break;
+            case 1:  // BRMSTAT: free blocks, number of files
+                subCpu.setD(0, uint32_t(bramFree()));
+                subCpu.setD(1, uint32_t(bramFiles.size()));
+                break;
+            case 2: case 3: {  // BRMSERCH, BRMREAD
+                int i = bramFind(a0);
+                if (i < 0) { carry = true; break; }
+                const BramFile& f = bramFiles[size_t(i)];
+                if (fn == 3)
+                    for (size_t k = 0; k < f.data.size(); ++k) subWrite8((a1 + uint32_t(k)) & 0xFFFFFF, f.data[k]);
+                subCpu.setD(0, f.blocks);
+                subCpu.setD(1, f.flag);
+                break;
+            }
+            case 4: {  // BRMWRITE: a0 = name[11], flag, blocks.w; a1 = data
+                BramFile f;
+                for (int i = 0; i < 11; ++i) f.name[i] = subRead8((a0 + i) & 0xFFFFFF);
+                f.flag = subRead8((a0 + 11) & 0xFFFFFF);
+                f.blocks = uint16_t(subRead8((a0 + 12) & 0xFFFFFF) << 8 | subRead8((a0 + 13) & 0xFFFFFF));
+                f.data.resize(size_t(f.blocks) * (f.flag ? 32 : 64));
+                for (size_t k = 0; k < f.data.size(); ++k) f.data[k] = subRead8((a1 + uint32_t(k)) & 0xFFFFFF);
+                int old = bramFind(a0);
+                if (old >= 0) bramFiles.erase(bramFiles.begin() + old);
+                if (bramFree() < f.blocks + 1) { carry = true; break; }
+                bramFiles.push_back(std::move(f));
+                event("sub: backup RAM save written (kept in memory only)");
+                break;
+            }
+            case 5: {  // BRMDEL
+                int i = bramFind(a0);
+                if (i < 0) carry = true;
+                else bramFiles.erase(bramFiles.begin() + i);
+                break;
+            }
+            case 6: bramFiles.clear(); break;  // BRMFORMAT
+            case 8: {  // BRMVERIFY
+                int i = bramFind(a0);
+                if (i < 0) { carry = true; break; }
+                const BramFile& f = bramFiles[size_t(i)];
+                for (size_t k = 0; k < f.data.size() && !carry; ++k)
+                    carry = subRead8((a1 + uint32_t(k)) & 0xFFFFFF) != f.data[k];
+                break;
+            }
+            default:
+                if (firstTime("buram" + std::to_string(fn))) event("sub: _BURAM function %d not emulated", fn);
+                carry = true;
+                break;
+        }
+        if (firstTime("buramcall" + std::to_string(fn))) event("sub: _BURAM function %d", fn);
+        subCpu.setCarry(carry);
+    }
+
+    // ---------------------------------------------------------------- running
+    void resetMachine() {
+        ga = GateArray{};
+        subPending = 0;
+        timerPeriod = timerNext = 0;
+        cdc = Cdc{};
+        cdda = Cdda{};
+        bramFiles.clear();
+        z80BusReq = false;
+        std::memset(ioData, 0, sizeof ioData);
+        std::memset(ioCtrl, 0, sizeof ioCtrl);
+        pcmBank = pcmChannel = 0;
+        mainTime = subTime = lineStartMain = 0;
+        vintAt = 0;
+        vintArmed = mainYield = lastDisplay = false;
+        frame = 0;
+        ringPos[0] = ringPos[1] = 0;
+        seen[0].clear();
+        seen[1].clear();
+        onceEvents.clear();
+        rep.main = CpuReport{};
+        rep.sub = CpuReport{};
+        rep.main.name = "main";
+        rep.sub.name = "sub";
+        rep.main.startPc = 0xFF0000;
+        rep.sub.startPc = kSubBoot;
+        mainCpu.boot(0xFF0000, kMainSsp);
+        subCpu.boot(kSubBoot, kSubSsp);
+        updateMainIpl();
+        updateSubIpl();
+    }
+
+    void stepMain() {
+        uint32_t pc = mainCpu.getPC() & 0xFFFFFF;
+        if (pc < 0x020000 && mainBios(pc)) return;
+        ring[0][ringPos[0]++ & 15] = pc;
+        auto c0 = mainCpu.getClock();
+        mainCpu.execute();
+        mainTime += uint64_t(std::max<int64_t>(mainCpu.getClock() - c0, 4));
+        ++rep.main.instructions;
+        if (mainCpu.isHalted()) stop(true, "CPU halted (double fault)");
+    }
+    void stepSub() {
+        uint32_t pc = subCpu.getPC() & 0xFFFFFF;
+        if (pc < kSpLoad && subBios(pc)) return;
+        ring[1][ringPos[1]++ & 15] = pc;
+        auto c0 = subCpu.getClock();
+        subCpu.execute();
+        subTime += uint64_t(std::max<int64_t>(subCpu.getClock() - c0, 4));
+        ++rep.sub.instructions;
+        if (subCpu.isHalted()) stop(false, "CPU halted (double fault)");
+    }
+
+    void runMainUntil(uint64_t t) {
+        while (mainTime < t) {
+            if (vintArmed && mainTime >= vintAt) {
+                vintArmed = false;
+                vdp.raiseVint();
+                updateMainIpl();
+            }
+            if (rep.main.stopped) { mainTime = t; break; }
+            stepMain();
+            if (mainYield) { mainYield = false; break; }
+        }
+    }
+    void subTimers(uint64_t upTo) {
+        while (timerPeriod && timerNext <= upTo) {
+            subPending |= 0x08;
+            timerNext += timerPeriod;
+            updateSubIpl();
+        }
+    }
+    void runSubUntil(uint64_t t) {
+        bool held = !(ga.resetReg & 1) || (ga.resetReg & 2);
+        if (rep.sub.stopped || held) {
+            subTimers(t);
+            subTime = std::max(subTime, t);
+            return;
+        }
+        while (subTime < t && !rep.sub.stopped) {
+            subTimers(subTime);
+            stepSub();
+        }
+    }
+
+    void runFrame() {
+        uint64_t lineStartSub = subTime;
+        for (line = 0; line < Vdp::kLines; ++line) {
+            vdp.startLine(line);
+            if (line == Vdp::kActiveLines) {
+                prgRam[kVsyncFlag] = 0xFF;  // releases _WAITVSYNC
+                vintAt = lineStartMain + kVintDelay;
+                vintArmed = true;
+            }
+            updateMainIpl();
+            uint64_t mainEnd = lineStartMain + kMainPerLine;
+            uint64_t subEnd = lineStartSub + kSubPerLine;
+            while (mainTime < mainEnd || subTime < subEnd) {
+                runMainUntil(std::min(mainEnd, mainTime + kInterleave));
+                uint64_t done = std::min(mainTime, mainEnd) - std::min(lineStartMain, mainTime);
+                uint64_t subTarget = mainTime >= mainEnd ? subEnd : lineStartSub + done * kSubPerLine / kMainPerLine;
+                runSubUntil(std::min(subTarget, subEnd));
+                if (rep.main.stopped && rep.sub.stopped) { mainTime = mainEnd; subTime = subEnd; }
+            }
+            lineStartMain += kMainPerLine;
+            lineStartSub += kSubPerLine;
+        }
+        if (vdp.displayEnabled() != lastDisplay) {
+            lastDisplay = vdp.displayEnabled();
+            event("display turned %s", lastDisplay ? "on" : "off");
+        }
+        ++frame;
+    }
+
+    void finishCpu(bool isMain) {
+        CpuReport& c = isMain ? rep.main : rep.sub;
+        Cpu& cpu = isMain ? mainCpu : subCpu;
+        c.pc = cpu.getPC() & 0xFFFFFF;
+        if (!c.stopped) {
+            if (!isMain && c.pc >= kSubWaitVsync && c.pc < kSubWaitVsync + 0x0C) c.state = "waiting for V-blank (_WAITVSYNC)";
+            else c.state = "running";
+        }
+        int k = isMain ? 0 : 1;
+        size_t n = std::min<size_t>(ringPos[k], 12);
+        c.trace.clear();
+        for (size_t i = ringPos[k] - n; i < ringPos[k]; ++i) {
+            uint32_t pc = ring[k][i & 15];
+            char dasm[128] = {};
+            cpu.disassemble(dasm, pc);
+            for (char& ch : dasm) if (ch == '\t') ch = ' ';
+            c.trace.push_back(hex(pc).substr(1) + "  " + dasm);
+        }
     }
 };
 
 SegaCd::SegaCd() : impl_(new Impl()) {}
 SegaCd::~SegaCd() = default;
 
-uint8_t SegaCd::mainRead8(uint32_t a) { uint8_t* p = impl_->mainBus.map(a & 0xFFFFFF); return p ? *p : 0; }
-uint8_t SegaCd::subRead8(uint32_t a) { uint8_t* p = impl_->subBus.map(a & 0xFFFFFF); return p ? *p : 0; }
+uint8_t SegaCd::mainRead8(uint32_t a) {
+    uint16_t w = impl_->mainPeek16(a & 0xFFFFFE);
+    if (a >= 0xA12000 && a < 0xA12040) return impl_->mainGaRead8(a & 0x3F);
+    return (a & 1) ? uint8_t(w) : uint8_t(w >> 8);
+}
+uint8_t SegaCd::subRead8(uint32_t a) {
+    uint16_t w = impl_->subPeek16(a & 0xFFFFFE);
+    if (a >= 0xFF8000) return impl_->subGaRead8(a & 0x1FF);
+    return (a & 1) ? uint8_t(w) : uint8_t(w >> 8);
+}
 
 bool SegaCd::loadBootPrograms(const Disc& disc, std::string& err) {
+    Impl& m = *impl_;
     uint8_t hdr[512];
     SegaCdHeader h;
     if (!disc.readData(0, hdr, sizeof hdr) || !parseSegaCdHeader(hdr, h, err)) {
@@ -108,84 +1186,94 @@ bool SegaCd::loadBootPrograms(const Disc& disc, std::string& err) {
     }
     // The IP runs from disc offset 0x200 to the end of the area the header gives.
     uint32_t ipEnd = h.ipOffset + h.ipSize;
-    if (ipEnd <= kIpDiscStart || ipEnd - kIpDiscStart > kMainRamSize) { err = "IP size out of range"; return false; }
-    if (h.spSize == 0 || kSpLoad + h.spSize > kPrgRamSize) { err = "SP size out of range"; return false; }
-    loaded_ = BootProbe{};
-    loaded_.ipLoadSize = ipEnd - kIpDiscStart;
-    loaded_.spLoadSize = h.spSize;
-    if (!disc.readData(kIpDiscStart, impl_->mainRam.data(), loaded_.ipLoadSize)) { err = "cannot read the IP"; return false; }
-    if (!disc.readData(h.spOffset, impl_->prgRam.data() + kSpLoad, h.spSize)) { err = "cannot read the SP"; return false; }
+    if (ipEnd <= kIpDiscStart || ipEnd - kIpDiscStart > 0xFD00) { err = "IP size out of range"; return false; }
+    if (h.spSize < 0x30 || kSpLoad + h.spSize > kPrgRamSize) { err = "SP size out of range"; return false; }
+    m.disc = &disc;
+    m.rep = RunReport{};
+    m.rep.ipLoadSize = ipEnd - kIpDiscStart;
+    m.rep.spLoadSize = h.spSize;
+    if (!disc.readData(kIpDiscStart, m.mainRam.data(), m.rep.ipLoadSize)) { err = "cannot read the IP"; return false; }
+    if (!disc.readData(h.spOffset, m.prgRam.data() + kSpLoad, h.spSize)) { err = "cannot read the SP"; return false; }
     // SP entry table: four word offsets at $6020, each relative to $6020.
     for (int i = 0; i < 4; ++i) {
         uint32_t at = 0x6020 + 2 * i;
-        uint16_t off = uint16_t(impl_->prgRam[at] << 8 | impl_->prgRam[at + 1]);
-        loaded_.spEntryOffsets[i] = off;
-        loaded_.spEntries[i] = 0x6020 + off;
+        m.rep.spEntries[i] = 0x6020 + get16(&m.prgRam[at]);
     }
+    std::string isoErr;
+    m.haveIso = readIsoVolume([&](uint32_t lba, uint8_t* out) { return disc.readDataSector(lba, out); }, m.iso, isoErr);
+
+    m.buildBios(m.rep.spEntries);
+    m.vdp.reset();
+    m.resetMachine();
     return true;
 }
 
-BootProbe SegaCd::probeBoot(uint64_t maxInstructions) {
-    BootProbe p = loaded_;
-    p.main.name = "main";
-    p.sub.name = "sub";
-    p.main.startPc = kMainRam;
-    p.sub.startPc = p.spEntries[0];  // SP init entry
-    // The reset sequence reads the (absent) BIOS vectors; that is not part of the probe.
-    impl_->mainCpu.boot(p.main.startPc, 0xFFFD00);
-    impl_->subCpu.boot(p.sub.startPc, 0x5E80);
-    impl_->mainBus.seen.clear();
-    impl_->subBus.seen.clear();
-    impl_->mainBus.probe = &p.main;
-    impl_->subBus.probe = &p.sub;
-
-    struct Lane { Cpu& cpu; Impl::CpuBus& bus; CpuProbe& probe; bool isMain; };
-    Lane lanes[2] = {{impl_->mainCpu, impl_->mainBus, p.main, true}, {impl_->subCpu, impl_->subBus, p.sub, false}};
-    for (uint64_t step = 0; step < maxInstructions; ++step) {
-        bool anyRunning = false;
-        for (auto& l : lanes) {
-            if (l.probe.stopped) continue;
-            anyRunning = true;
-            uint32_t pc = l.cpu.getPC();
-            bool inBios = l.isMain ? pc < 0x020000 : pc < kSpLoad;
-            if (inBios) { l.probe.stopped = true; l.probe.stopReason = "BIOS call at " + hex(pc); continue; }
-            l.bus.fault = false;
-            l.cpu.execute();
-            ++l.probe.instructions;
-            uint32_t next = l.cpu.getPC();
-            if (l.isMain ? next < 0x020000 : next < kSpLoad) {
-                // A jump into BIOS code; its prefetch from BIOS space is expected, not a fault.
-                l.probe.stopped = true;
-                l.probe.stopReason = "BIOS call at " + hex(next);
-                l.probe.unmapped.clear();
-            } else if (l.bus.fault) { l.probe.stopped = true; l.probe.stopReason = "unemulated hardware access"; }
-            else if (l.cpu.isHalted()) { l.probe.stopped = true; l.probe.stopReason = "CPU halted"; }
-        }
-        if (!anyRunning) break;
-    }
-    for (auto& l : lanes) {
-        l.probe.pc = l.cpu.getPC();
-        if (!l.probe.stopped) l.probe.stopReason = "still running after the instruction limit";
-    }
-    impl_->mainBus.probe = impl_->subBus.probe = nullptr;
-    return p;
+RunReport SegaCd::run(uint32_t frames) {
+    Impl& m = *impl_;
+    if (!m.disc) return m.rep;
+    for (uint32_t f = 0; f < frames && !(m.rep.main.stopped && m.rep.sub.stopped); ++f) m.runFrame();
+    m.cddaUpdate();
+    RunReport r = m.rep;
+    r.frames = m.frame;
+    m.finishCpu(true);
+    m.finishCpu(false);
+    r.main = m.rep.main;
+    r.sub = m.rep.sub;
+    r.vdpWrites = m.vdp.portWrites();
+    r.vdpDmas = m.vdp.dmaCount();
+    r.displayOn = m.vdp.displayEnabled();
+    if (m.cdda.playing)
+        r.cdAudio = std::string(m.cdda.paused ? "paused" : "playing") + ", track " + std::to_string(m.cdda.track);
+    else
+        r.cdAudio = "stopped";
+    return r;
 }
 
-std::string describeBootProbe(const BootProbe& p) {
-    std::string s = "Boot probe\n";
-    s += "  IP loaded: " + std::to_string(p.ipLoadSize) + " bytes at $FF0000\n";
-    s += "  SP loaded: " + std::to_string(p.spLoadSize) + " bytes at $006000\n";
+std::string describeRun(const RunReport& r) {
+    char b[200];
+    std::string s;
+    std::snprintf(b, sizeof b, "Boot run: %u frames (%.1f s of game time)\n", r.frames, r.frames / 60.0);
+    s += b;
+    s += "  IP " + std::to_string(r.ipLoadSize) + " bytes, SP " + std::to_string(r.spLoadSize) + " bytes\n";
     s += "  SP entries:";
-    for (int i = 0; i < 4; ++i) s += " " + hex(p.spEntries[i]);
+    for (uint32_t e : r.spEntries) s += " " + hex(e);
     s += "\n";
-    for (const CpuProbe* c : {&p.main, &p.sub}) {
-        s += "  " + c->name + " CPU: start " + hex(c->startPc) + ", " + std::to_string(c->instructions) +
-             " instructions, now at " + hex(c->pc) + "\n    " + c->stopReason + "\n";
-        if (!c->unmapped.empty()) {
-            s += "    unemulated:";
-            for (auto& a : c->unmapped) s += " " + a;
-            s += "\n";
+    for (const CpuReport* c : {&r.main, &r.sub}) {
+        std::snprintf(b, sizeof b, "  %s CPU: %s\n    at %s, %llu instructions\n", c->name.c_str(), c->state.c_str(),
+                      hex(c->pc).c_str(), static_cast<unsigned long long>(c->instructions));
+        s += b;
+    }
+    std::snprintf(b, sizeof b, "  display %s, %llu VDP writes, %llu DMAs\n", r.displayOn ? "on" : "off",
+                  static_cast<unsigned long long>(r.vdpWrites), static_cast<unsigned long long>(r.vdpDmas));
+    s += b;
+    std::snprintf(b, sizeof b, "  CD: %u reads, %u sectors; CD audio %s\n", r.cdReads, r.sectorsRead, r.cdAudio.c_str());
+    s += b;
+    if (!r.cdbiosCalls.empty()) {
+        s += "  _CDBIOS calls:";
+        int n = 0;
+        for (auto& [fn, count] : r.cdbiosCalls) {
+            std::snprintf(b, sizeof b, "%s %02X x%llu", (n++ % 4 == 0) ? "\n   " : ",", fn, static_cast<unsigned long long>(count));
+            s += b;
         }
+        s += "\n";
+    }
+    if (!r.buramCalls.empty()) {
+        s += "  _BURAM calls:";
+        for (auto& [fn, count] : r.buramCalls) {
+            std::snprintf(b, sizeof b, " %d x%llu", fn, static_cast<unsigned long long>(count));
+            s += b;
+        }
+        s += "\n";
+    }
+    s += "\nEvents\n";
+    for (const std::string& e : r.events) s += "  " + e + "\n";
+    for (const CpuReport* c : {&r.main, &r.sub}) {
+        if (!c->unmapped.empty()) {
+            s += "\nUnemulated " + c->name + " accesses\n";
+            for (const std::string& u : c->unmapped) s += "  " + u + "\n";
+        }
+        s += "\nLast " + c->name + " instructions\n";
+        for (const std::string& t : c->trace) s += "  " + t + "\n";
     }
     return s;
 }
