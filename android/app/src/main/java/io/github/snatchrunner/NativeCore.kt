@@ -35,6 +35,10 @@ object NativeCore {
     @JvmStatic
     external fun setGun(handle: Long, connected: Boolean, x: Int, y: Int, onScreen: Boolean, trigger: Boolean)
 
+    /** True while the game is using the light gun (shooting scenes). */
+    @JvmStatic
+    external fun gunInUse(handle: Long): Boolean
+
     /** Puts saved games (from [takeBackupRam]) back before the first frame. False if not valid. */
     @JvmStatic
     external fun loadBackupRam(handle: Long, data: ByteArray): Boolean

@@ -55,7 +55,9 @@ class GameActivity : Activity() {
             val gun = view.gunFrame()
             val width = synchronized(core) {
                 NativeCore.setGun(s.handle, gun.connected, gun.x, gun.y, gun.onScreen, gun.trigger)
-                NativeCore.runFrame(s.handle, view.pad, pixels)
+                val w = NativeCore.runFrame(s.handle, view.pad or gun.tapPad, pixels)
+                view.gunInUse = NativeCore.gunInUse(s.handle)
+                w
             }
             if (++frame % 30 == 0L) storeSaves(s.handle)
             view.present(pixels, width)

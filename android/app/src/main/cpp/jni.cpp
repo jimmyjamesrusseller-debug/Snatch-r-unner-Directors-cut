@@ -144,6 +144,13 @@ Java_io_github_snatchrunner_NativeCore_setGun(JNIEnv*, jclass, jlong handle, jbo
     if (game) game->machine.setGun(connected, x, y, onScreen, trigger);
 }
 
+// True while the game is using the light gun (shooting scenes).
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_snatchrunner_NativeCore_gunInUse(JNIEnv*, jclass, jlong handle) {
+    auto* game = reinterpret_cast<Game*>(handle);
+    return game && game->machine.gunInUse() ? JNI_TRUE : JNI_FALSE;
+}
+
 // Puts saved backup RAM back (before the first frame). False if the data is not a valid save.
 extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_snatchrunner_NativeCore_loadBackupRam(JNIEnv* env, jclass, jlong handle, jbyteArray data) {

@@ -13,9 +13,10 @@ import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.min
 
-/** Shows the game picture and on-screen pad controls (D-pad, A, B, C, Start). With the light gun
- *  on, a tap on the picture aims and shoots there; a tap off the picture, or a second finger,
- *  shoots off the screen, which reloads. */
+/** Shows the game picture and on-screen pad controls (D-pad, A, B, C, Start). A tap on the
+ *  picture presses A (to pick the highlighted menu item). In shooting scenes, with the light gun
+ *  on, a tap on the picture aims and shoots there instead; a tap off the picture, or a second
+ *  finger, shoots off the screen, which reloads. */
 class GameView(context: Context) : View(context) {
 
     /** Buttons held right now, as [Pad] bits. Read by the emulation thread. */
@@ -27,8 +28,13 @@ class GameView(context: Context) : View(context) {
     @Volatile
     var gunEnabled = true
 
-    /** The light gun for one frame, in picture pixels. */
-    class Gun(val connected: Boolean, val x: Int, val y: Int, val onScreen: Boolean, val trigger: Boolean)
+    /** Set each frame: the game is in a shooting scene (it is using the gun). */
+    @Volatile
+    var gunInUse = false
+
+    /** The light gun for one frame, in picture pixels, and pad bits pressed by taps. */
+    class Gun(val connected: Boolean, val x: Int, val y: Int, val onScreen: Boolean, val trigger: Boolean,
+              val tapPad: Int)
 
     private val gunLock = Any()
     private var gunX = 0
@@ -40,6 +46,7 @@ class GameView(context: Context) : View(context) {
     private var holdFrames = 0
     private var lastTrigger = false
     private var shotAtMs = 0L
+    private var tapIsA = false                 // the current tap presses A instead of shooting
 
     private val lock = Any()
     private val frame = Bitmap.createBitmap(SCREEN_W, SCREEN_H, Bitmap.Config.ARGB_8888)
@@ -87,7 +94,8 @@ class GameView(context: Context) : View(context) {
             trigger = shotPointers.isNotEmpty() || holdFrames > 0
         }
         lastTrigger = trigger
-        Gun(gunEnabled, gunX, gunY, gunOnScreen, trigger)
+        if (tapIsA) Gun(gunEnabled, gunX, gunY, gunOnScreen, false, if (trigger) Pad.A else 0)
+        else Gun(gunEnabled, gunX, gunY, gunOnScreen, trigger, 0)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -164,8 +172,15 @@ class GameView(context: Context) : View(context) {
                     val i = e.actionIndex
                     val x = e.getX(i)
                     val y = e.getY(i)
-                    if (gunEnabled && hit(x, y) == 0) {
+                    val shooting = gunEnabled && gunInUse
+                    if (hit(x, y) == 0 && shotPointers.isEmpty() && !shooting && gameRect.contains(x, y)) {
+                        // Not a shooting scene: a tap on the picture presses A.
+                        tapIsA = true
+                        shotPointers.add(e.getPointerId(i))
+                        ++shots
+                    } else if (shooting && hit(x, y) == 0) {
                         // On the picture: shoot there. Off it, or a second finger: reload.
+                        tapIsA = false
                         aim(x, y, gameRect.contains(x, y) && shotPointers.isEmpty())
                         shotPointers.add(e.getPointerId(i))
                         ++shots
@@ -174,7 +189,7 @@ class GameView(context: Context) : View(context) {
                 }
                 MotionEvent.ACTION_MOVE -> {
                     // Holding the first shooting finger down and sliding it moves the aim.
-                    if (shotPointers.size == 1 && gunOnScreen) {
+                    if (shotPointers.size == 1 && gunOnScreen && !tapIsA) {
                         val i = e.findPointerIndex(shotPointers.first())
                         if (i >= 0 && gameRect.contains(e.getX(i), e.getY(i))) aim(e.getX(i), e.getY(i), true)
                     }

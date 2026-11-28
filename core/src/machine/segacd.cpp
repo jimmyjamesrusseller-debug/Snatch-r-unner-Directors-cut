@@ -3,6 +3,7 @@
 #include "cpu.h"
 #include "fm.h"
 #include "justifier.h"
+#include "menu_finder.h"
 #include "pcm.h"
 #include "snr/iso9660.h"
 #include "snr/segacd_header.h"
@@ -214,6 +215,8 @@ struct SegaCd::Impl {
     uint8_t ioData[3] = {}, ioCtrl[3] = {};
     uint8_t pad = 0;               // buttons held, SegaCd::kPad* bits
     Justifier gun;                 // light gun in port 2 (host input: kept across resets)
+    bool gunWasInUse = false;
+    MenuFinder menuFinder;         // looks for the menu cursor in main RAM (for tapping menus)
     std::vector<uint32_t> fb = std::vector<uint32_t>(size_t(SegaCd::kScreenWidth) * SegaCd::kScreenHeight, 0xFF000000u);
     int fbWidth = 320;
     uint64_t psgWrites = 0;
@@ -1434,8 +1437,21 @@ uint32_t SegaCd::backupRamChanges() const { return impl_->bramChanges; }
 const uint32_t* SegaCd::framebuffer() const { return impl_->fb.data(); }
 int SegaCd::frameWidth() const { return impl_->fbWidth; }
 bool SegaCd::running() const { return impl_->disc && !(impl_->rep.main.stopped && impl_->rep.sub.stopped); }
+bool SegaCd::gunInUse() const {
+    const Impl& m = *impl_;
+    return m.gun.connected && (m.ioCtrl[1] & 0x80) && (m.vdp.reg(11) & 0x08);
+}
 void SegaCd::runFrame() {
-    if (running()) impl_->runFrame();
+    Impl& m = *impl_;
+    if (running()) {
+        m.menuFinder.frame(m.pad, m.mainRam.data());
+        m.runFrame();
+        if (gunInUse() != m.gunWasInUse) {
+            m.gunWasInUse = !m.gunWasInUse;
+            m.event("light gun %s (port 2 /HL and external interrupt %s)", m.gunWasInUse ? "in use" : "not in use",
+                    m.gunWasInUse ? "on" : "off");
+        }
+    }
     else impl_->audioOut.clear();
 }
 const int16_t* SegaCd::audio(size_t& frames) const {
@@ -1492,6 +1508,7 @@ RunReport SegaCd::report() {
         for (size_t i = 0; i < v.changes.size(); ++i) vs += (i % 4 == 0 ? "\n     " : ", ") + v.changes[i];
     }
     r.video = vs;
+    r.menuFinder = m.menuFinder.describe();
     return r;
 }
 
@@ -1534,6 +1551,7 @@ std::string describeRun(const RunReport& r) {
     if (!r.pcm.empty()) s += "  " + r.pcm + "\n";
     if (!r.drive.empty()) s += "  " + r.drive + "\n";
     if (!r.video.empty()) s += "  " + r.video + "\n";
+    if (!r.menuFinder.empty()) s += "\n" + r.menuFinder;
     s += "\nEvents\n";
     for (size_t i = 0; i < r.events.size(); ++i) {
         if (r.eventsDropped && i == kEventsFirst) {

@@ -539,6 +539,7 @@ TEST(machine_reads_the_light_gun) {
     m.runFrame();
     CHECK_EQ(m.mainRead8(0xFF1000), uint8_t(0x1F));
     CHECK_EQ(mainWord(m, 0xFF1004), uint16_t(0));
+    CHECK(!m.gunInUse());
 
     // Gun aimed at (100, 50), trigger up: one interrupt per frame, HV latched at that spot.
     m.setGun(true, 100, 50, true, false);
@@ -546,6 +547,7 @@ TEST(machine_reads_the_light_gun) {
     m.runFrame();
     CHECK_EQ(mainWord(m, 0xFF1004), uint16_t(2));
     CHECK_EQ(mainWord(m, 0xFF1002), uint16_t(50 << 8 | 50));
+    CHECK(m.gunInUse());  // /HL and the external interrupt are on
     CHECK_EQ(m.mainRead8(0xFF1000), uint8_t(0x13));  // TH low: trigger and start up (D0, D1 high)
 
     // Trigger pulled at (200, 180).

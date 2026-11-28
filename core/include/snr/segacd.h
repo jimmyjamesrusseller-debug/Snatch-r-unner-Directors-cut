@@ -43,6 +43,7 @@ struct RunReport {
     std::string pcm;                      // PCM chip state at the end
     std::string drive;                    // CD drive and Word RAM state at the end
     std::string video;                    // VDP state and mid-frame changes in the last frame
+    std::string menuFinder;               // candidate menu cursor bytes in main RAM
 };
 
 class SegaCd {
@@ -64,6 +65,9 @@ public:
     // Konami Justifier light gun in port 2 (empty while not connected). x, y: the aimed picture
     // pixel (x within frameWidth()). onScreen false = aimed off the screen (a shot there reloads).
     void setGun(bool connected, int x, int y, bool onScreen, bool trigger);
+    // True while the game is using the gun (port 2 /HL and the external interrupt both on),
+    // i.e. in shooting scenes; elsewhere the app turns taps into button presses.
+    bool gunInUse() const;
     // The internal backup RAM (saved games), to keep between runs. Load it after
     // loadBootPrograms (which empties it). backupRamChanges() goes up whenever the game writes,
     // deletes or formats, so the app knows when to save.
