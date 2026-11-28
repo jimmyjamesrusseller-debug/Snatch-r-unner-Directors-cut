@@ -22,8 +22,8 @@ T-95035). CHD support and the resource-pack decompressor come next.
 
 ## Android
 
-The app in `android/` builds the same C++ core with the NDK. Each CI run uploads a debug APK
-(`snatchrunner-debug-apk`) under the run's Artifacts. Install it on an arm64 phone, tap
+The app in `android/` builds the same C++ core with the NDK. Each CI run uploads a debug APK named
+after its version (`snatchrunner-v0.1.N-debug.apk`, N = the CI run number) under the run's Artifacts. Install it on an arm64 phone, tap
 *Choose disc folder*, and pick the folder that holds your `.cue` and `.bin` files. The app
 reads them in place through Android's file picker and reports what it finds.
 
