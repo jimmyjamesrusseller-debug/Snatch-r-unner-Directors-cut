@@ -147,6 +147,7 @@ struct SegaCd::Impl {
     std::vector<int16_t> pcmOut;    // PCM samples made this frame (stereo, chip rate)
     std::vector<int16_t> audioOut;  // the frame's mixed sound (stereo, kAudioRate)
     uint64_t audioFrac = 0;         // carries the fraction of a sample between frames
+    float pcmLp[2][2] = {};         // PCM smoothing filter state: [stage][channel]
     // CD audio sectors read ahead for playback.
     std::vector<uint8_t> cddaBuf;
     uint32_t cddaBufLba = 0, cddaBufCount = 0;
@@ -1096,6 +1097,7 @@ struct SegaCd::Impl {
         pcmOut.clear();
         audioOut.clear();
         audioFrac = 0;
+        std::memset(pcmLp, 0, sizeof pcmLp);
         cddaBufCount = 0;
         vintAt = 0;
         vintArmed = mainYield = lastDisplay = false;
@@ -1255,6 +1257,18 @@ struct SegaCd::Impl {
         audioOut.assign(n * 2, 0);
         std::vector<int32_t> mix(n * 2, 0);
 
+        // The console smooths the PCM chip's stepped output with an analog filter before mixing.
+        // Approximated by two one-pole low-passes at 12 kHz (about -3 dB at 7.7 kHz overall).
+        {
+            constexpr float kA = 0.9014f;  // 1 - exp(-2 pi 12000 / 32552)
+            for (size_t i = 0; i + 1 < pcmOut.size(); i += 2)
+                for (int c = 0; c < 2; ++c) {
+                    float x = pcmOut[i + size_t(c)];
+                    pcmLp[0][c] += kA * (x - pcmLp[0][c]);
+                    pcmLp[1][c] += kA * (pcmLp[0][c] - pcmLp[1][c]);
+                    pcmOut[i + size_t(c)] = int16_t(std::clamp(int(pcmLp[1][c]), -32768, 32767));
+                }
+        }
         // FM and PCM: stretch this frame's chip samples over the output samples.
         fm.run(lineStartMain, fmOut);
         for (std::vector<int16_t>* src : {&fmOut, &pcmOut}) {
