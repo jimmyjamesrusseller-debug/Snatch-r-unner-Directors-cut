@@ -92,8 +92,10 @@ void writeRaw2352(std::ofstream& f, const std::vector<Sector>& user) {
     }
 }
 
+// Audio frames hold an ascending byte ramp starting at `fill`, so byte order matters.
 void writeAudio(std::ofstream& f, uint32_t sectors, uint8_t fill) {
-    std::vector<char> buf(2352, char(fill));
+    std::vector<char> buf(2352);
+    for (size_t b = 0; b < buf.size(); ++b) buf[b] = char(uint8_t(fill + b));
     for (uint32_t i = 0; i < sectors; ++i) f.write(buf.data(), 2352);
 }
 
@@ -165,6 +167,7 @@ TEST(single_bin_cue) {
     uint8_t frame[2352];
     CHECK(disc->readAudio(2, 0, frame, 1));
     CHECK_EQ(frame[0], uint8_t(0x11));
+    CHECK_EQ(frame[1], uint8_t(0x12));
     CHECK(!disc->readAudio(2, 10, frame, 1));
     fs::remove_all(d);
 }
@@ -198,7 +201,7 @@ TEST(redump_multi_file_cue) {
     checkVolume(*disc);
     uint8_t frame[2352];
     CHECK(disc->readAudio(3, 29, frame, 1));
-    CHECK_EQ(frame[100], uint8_t(0x33));
+    CHECK_EQ(frame[100], uint8_t(0x33 + 100));
     fs::remove_all(d);
 }
 
@@ -276,5 +279,68 @@ TEST(reads_through_open_descriptor) {
     if (disc) checkVolume(*disc);
     ::close(fd);
     fs::remove_all(d);
+}
+#endif
+
+// The synthetic single-BIN disc, written for tools/make_test_chd.sh.
+bool writeSyntheticDisc(const std::string& dir) {
+    auto user = buildDataTrack();
+    std::ofstream f(fs::path(dir) / "disc.bin", std::ios::binary);
+    writeRaw2352(f, user);
+    writeAudio(f, 150 + 10, 0x11);
+    std::ofstream(fs::path(dir) / "disc.cue") <<
+        "FILE \"disc.bin\" BINARY\n"
+        "  TRACK 01 MODE1/2352\n"
+        "    INDEX 01 00:00:00\n"
+        "  TRACK 02 AUDIO\n"
+        "    INDEX 00 00:00:24\n"
+        "    INDEX 01 00:02:24\n";
+    return bool(f);
+}
+
+TEST(chd_image) {
+    // tests/fixtures/synthetic.chd = the synthetic disc above, converted with chdman createcd.
+    std::string err;
+    auto disc = Disc::open(std::string(SNR_FIXTURE_DIR) + "/synthetic.chd", err);
+    CHECK(disc != nullptr);
+    if (!disc) { std::fprintf(stderr, "  %s\n", err.c_str()); return; }
+    auto& t = disc->tracks();
+    CHECK_EQ(t.size(), size_t(2));
+    CHECK(t[0].mode == TrackMode::Mode1_2352);
+    CHECK_EQ(t[0].startLba, 0u);
+    CHECK_EQ(t[0].sectorCount, 24u);
+    CHECK(t[1].mode == TrackMode::Audio);
+    CHECK_EQ(t[1].startLba, 24u + 150u);
+    CHECK_EQ(t[1].sectorCount, 10u);
+    checkVolume(*disc);
+    uint8_t frame[2352];
+    CHECK(disc->readAudio(2, 9, frame, 1));
+    CHECK_EQ(frame[0], uint8_t(0x11));  // little-endian, same bytes as the BIN
+    CHECK_EQ(frame[1], uint8_t(0x12));
+    CHECK_EQ(frame[2351], uint8_t(0x11 + 2351));
+    CHECK(!disc->readAudio(2, 10, frame, 1));
+}
+
+TEST(chd_rejects_garbage) {
+    fs::path d = tempDir("badchd");
+    std::ofstream(d / "x.chd") << "not a chd";
+    std::string err;
+    CHECK(Disc::open((d / "x.chd").string(), err) == nullptr);
+    CHECK(Disc::open((d / "x.iso").string(), err) == nullptr);
+    fs::remove_all(d);
+}
+
+#if !defined(_WIN32)
+TEST(chd_through_open_descriptor) {
+    // Android passes the CHD as an open descriptor only.
+    int fd = ::open((std::string(SNR_FIXTURE_DIR) + "/synthetic.chd").c_str(), O_RDONLY);
+    CHECK(fd >= 0);
+    std::string err;
+    auto disc = Disc::openChd("fd:" + std::to_string(fd), err);
+    CHECK(disc != nullptr);
+    if (disc) checkVolume(*disc);
+    disc.reset();
+    CHECK(::lseek(fd, 0, SEEK_CUR) >= 0);  // the caller's descriptor is still open
+    ::close(fd);
 }
 #endif

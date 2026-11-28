@@ -16,9 +16,9 @@ own legally dumped disc there is no game.
 ## Status
 
 Phase 1 (groundwork): the disc reader. It opens a CUE sheet (one BIN for the whole disc, or
-one BIN per track as redump sets ship), reads the data track's ISO9660 file system and the
+one BIN per track as redump sets ship) or a CHD image, reads the data track's ISO9660 file system and the
 Sega CD system area, and checks that the disc is the supported US release (product code
-T-95035). CHD support and the resource-pack decompressor come next.
+T-95035). The resource-pack decompressor comes next.
 
 ## Android
 
@@ -38,6 +38,8 @@ cd android && ./gradlew assembleDebug
 
 ## Building the desktop tools
 
+Clone with submodules (`git clone --recursive`, or `git submodule update --init` afterwards).
+
 ```
 cmake -S . -B build
 cmake --build build
@@ -47,7 +49,7 @@ ctest --test-dir build        # unit tests run on synthetic images, no game data
 Inspect your own disc (prints tracks, header fields and the file list; writes nothing):
 
 ```
-build/snr-disc "path/to/your disc.cue"
+build/snr-disc "path/to/your disc.cue"   # or .chd
 ```
 
 ## Not affiliated
