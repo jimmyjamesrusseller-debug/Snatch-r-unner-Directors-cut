@@ -1,6 +1,7 @@
 #include "pcm.h"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace snr {
 
@@ -53,6 +54,15 @@ void Pcm::write(uint32_t reg, uint8_t v) {
             break;
         default: break;
     }
+}
+
+std::string Pcm::describe(int ch) const {
+    const Channel& c = chan_[ch & 7];
+    char b[96];
+    std::snprintf(b, sizeof b, "ch%d env %02X pan %02X fd %04X st %04X ls %04X at %04X (byte %02X)", ch & 7,
+                  unsigned(c.env), unsigned(c.pan), unsigned(c.fd), unsigned(c.st >> 11), unsigned(c.ls),
+                  unsigned((c.addr >> 11) & 0xFFFF), unsigned(ram_[(c.addr >> 11) & 0xFFFF]));
+    return b;
 }
 
 void Pcm::run(uint64_t samples, std::vector<int16_t>* out) {

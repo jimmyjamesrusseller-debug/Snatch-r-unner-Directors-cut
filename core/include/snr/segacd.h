@@ -44,6 +44,7 @@ struct RunReport {
     std::string drive;                    // CD drive and Word RAM state at the end
     std::string video;                    // VDP state and mid-frame changes in the last frame
     std::string menuFinder;               // candidate menu cursor bytes in main RAM
+    std::string polls;                    // what each CPU has been reading lately
 };
 
 class SegaCd {
@@ -75,6 +76,10 @@ public:
     std::vector<uint8_t> saveBackupRam() const;
     bool loadBackupRam(const std::vector<uint8_t>& data);
     uint32_t backupRamChanges() const;
+    // Save states: a snapshot of the whole machine, for the same disc. loadState returns false
+    // (and changes nothing) for a damaged snapshot or one from another disc or app version.
+    std::vector<uint8_t> saveState();
+    bool loadState(const std::vector<uint8_t>& data);
     void runFrame();
     // The last frame: kScreenWidth x kScreenHeight pixels, 0xAARRGGBB. frameWidth() is 320 or 256
     // (H40 / H32 mode); pixels to the right of it are black.

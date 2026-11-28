@@ -4,6 +4,7 @@
 #include "fm.h"
 #include "justifier.h"
 #include "menu_finder.h"
+#include "state_io.h"
 #include "pcm.h"
 #include "snr/iso9660.h"
 #include "snr/segacd_header.h"
@@ -238,13 +239,58 @@ struct SegaCd::Impl {
     std::array<uint32_t, 16> ring[2] = {};
     size_t ringPos[2] = {};
     std::set<uint32_t> seen[2];
+    // Recent data reads per CPU (not instruction fetches), to see what a waiting CPU polls.
+    struct Read {
+        uint32_t addr, pc;
+        uint16_t value;
+    };
+    std::array<Read, 1024> reads[2] = {};
+    size_t readPos[2] = {};
+    void noteRead(bool isMain, uint32_t a, uint16_t v) {
+        Cpu& cpu = isMain ? mainCpu : subCpu;
+        uint32_t pc = cpu.getPC0() & 0xFFFFFF;
+        if (a >= pc && a < pc + 12) return;  // the instruction's own words
+        int k = isMain ? 0 : 1;
+        reads[k][readPos[k]++ & 1023] = Read{a & 0xFFFFFF, pc, v};
+    }
+    // The addresses read most often lately, with the last value and reader.
+    std::string pollSummary(bool isMain) const {
+        int k = isMain ? 0 : 1;
+        size_t n = std::min<size_t>(readPos[k], 1024);
+        std::map<uint32_t, std::pair<int, size_t>> count;  // addr -> (reads, latest index)
+        for (size_t i = readPos[k] - n; i < readPos[k]; ++i) {
+            auto& e = count[reads[k][i & 1023].addr];
+            e.first++;
+            e.second = i;
+        }
+        std::vector<std::pair<int, uint32_t>> top;
+        for (auto& [a, e] : count) top.push_back({e.first, a});
+        std::sort(top.begin(), top.end(), [](auto& x, auto& y) { return x.first > y.first; });
+        std::string s;
+        char b[80];
+        for (size_t i = 0; i < top.size() && i < 10; ++i) {
+            const Read& r = reads[k][count[top[i].second].second & 1023];
+            std::snprintf(b, sizeof b, "    %s x%d = %04X (pc %s)\n", hex(r.addr).c_str(), top[i].first,
+                          unsigned(r.value), hex(r.pc).c_str());
+            s += b;
+        }
+        return s.empty() ? "    none\n" : s;
+    }
     std::set<std::string> onceEvents;
 
     struct CpuBus final : Bus {
         Impl* m = nullptr;
         bool isMain = true;
-        uint8_t read8(uint32_t a) override { return isMain ? m->mainRead8(a) : m->subRead8(a); }
-        uint16_t read16(uint32_t a) override { return isMain ? m->mainRead16(a) : m->subRead16(a); }
+        uint8_t read8(uint32_t a) override {
+            uint8_t v = isMain ? m->mainRead8(a) : m->subRead8(a);
+            m->noteRead(isMain, a, v);
+            return v;
+        }
+        uint16_t read16(uint32_t a) override {
+            uint16_t v = isMain ? m->mainRead16(a) : m->subRead16(a);
+            m->noteRead(isMain, a, v);
+            return v;
+        }
         void write8(uint32_t a, uint8_t v) override { isMain ? m->mainWrite8(a, v) : m->subWrite8(a, v); }
         void write16(uint32_t a, uint16_t v) override { isMain ? m->mainWrite16(a, v) : m->subWrite16(a, v); }
         uint16_t peek16(uint32_t a) override { return isMain ? m->mainPeek16(a) : m->subPeek16(a); }
@@ -1306,6 +1352,37 @@ struct SegaCd::Impl {
         for (size_t i = 0; i < n * 2; ++i) audioOut[i] = int16_t(std::clamp(mix[i], -32768, 32767));
     }
 
+    // ---------------------------------------------------------------- save states
+    // Everything that changes while the game runs. Not included: the disc, reports, backup RAM
+    // and host input (pad, gun), which the app sets every frame.
+    void state(StateIo& s) {
+        uint32_t id[6] = {rep.ipLoadSize, rep.spLoadSize, rep.spEntries[0], rep.spEntries[1], rep.spEntries[2],
+                          rep.spEntries[3]};
+        uint32_t check[6];
+        std::memcpy(check, id, sizeof id);
+        s.pod(check);
+        if (std::memcmp(check, id, sizeof id) != 0) { s.fail(); return; }  // another disc
+        mainCpu.state(s);
+        subCpu.state(s);
+        s.vec(mainRom); s.vec(mainRam); s.vec(prgRam); s.vec(wordRam); s.vec(z80Ram); s.vec(backupRam);
+        pcm.state(s);
+        s.pod(pcmTime); s.pod(audioFrac); s.pod(pcmLp);
+        s.vec(cddaBuf, true); s.pod(cddaBufLba); s.pod(cddaBufCount);
+        vdp.state(s);
+        s.pod(ga); s.pod(subPending); s.pod(timerPeriod); s.pod(timerNext); s.pod(cdc); s.pod(cdda);
+        // Backup RAM (in-game saves) is left out on purpose: loading an older state must not
+        // undo saves made since, and the app keeps backup RAM in its own file.
+        s.pod(z80BusReq); s.pod(ioData); s.pod(ioCtrl);
+        s.vec(fb); s.pod(fbWidth); s.pod(psgWrites);
+        std::vector<uint8_t> fmState;
+        if (s.saving()) fm.saveState(fmState);
+        s.vec(fmState, true);
+        if (!s.saving() && s.ok() && !fm.loadState(fmState)) s.fail();
+        s.pod(mainTime); s.pod(subTime); s.pod(lineStartMain); s.pod(vintAt); s.pod(vintArmed);
+        s.pod(mainYield); s.pod(frame); s.pod(line); s.pod(lastDisplay);
+        s.pod(rep.main.stopped); s.pod(rep.sub.stopped);
+    }
+
     void finishCpu(bool isMain) {
         CpuReport& c = isMain ? rep.main : rep.sub;
         Cpu& cpu = isMain ? mainCpu : subCpu;
@@ -1435,6 +1512,49 @@ bool SegaCd::loadBackupRam(const std::vector<uint8_t>& in) {
     return true;
 }
 uint32_t SegaCd::backupRamChanges() const { return impl_->bramChanges; }
+
+// Save state file: "SNRSTAT1", payload size (u32), FNV-1a hash of the payload (u64), payload.
+// Host byte order: states are for the same phone and app version line.
+static constexpr char kStateMagic[8] = {'S', 'N', 'R', 'S', 'T', 'A', 'T', '1'};
+static uint64_t fnv1a(const uint8_t* p, size_t n) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
+    return h;
+}
+std::vector<uint8_t> SegaCd::saveState() {
+    std::vector<uint8_t> payload;
+    StateIo s(payload);
+    impl_->state(s);
+    std::vector<uint8_t> out(kStateMagic, kStateMagic + 8);
+    uint32_t n = uint32_t(payload.size());
+    uint64_t h = fnv1a(payload.data(), payload.size());
+    out.insert(out.end(), reinterpret_cast<uint8_t*>(&n), reinterpret_cast<uint8_t*>(&n) + 4);
+    out.insert(out.end(), reinterpret_cast<uint8_t*>(&h), reinterpret_cast<uint8_t*>(&h) + 8);
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+bool SegaCd::loadState(const std::vector<uint8_t>& in) {
+    Impl& m = *impl_;
+    if (!m.disc || in.size() < 20 || std::memcmp(in.data(), kStateMagic, 8) != 0) return false;
+    uint32_t n = 0;
+    uint64_t h = 0;
+    std::memcpy(&n, &in[8], 4);
+    std::memcpy(&h, &in[12], 8);
+    if (in.size() - 20 != n || fnv1a(&in[20], n) != h) return false;
+    std::vector<uint8_t> undo = saveState();  // put back if the snapshot does not fit
+    StateIo s(&in[20], n);
+    m.state(s);
+    if (!s.ok() || !s.atEnd()) {
+        StateIo u(&undo[20], undo.size() - 20);
+        m.state(u);
+        return false;
+    }
+    m.pcmOut.clear();
+    m.audioOut.clear();
+    m.fmOut.clear();
+    m.event("save state loaded");
+    return true;
+}
 const uint32_t* SegaCd::framebuffer() const { return impl_->fb.data(); }
 int SegaCd::frameWidth() const { return impl_->fbWidth; }
 bool SegaCd::running() const { return impl_->disc && !(impl_->rep.main.stopped && impl_->rep.sub.stopped); }
@@ -1486,10 +1606,9 @@ RunReport SegaCd::report() {
     std::snprintf(b, sizeof b, "PCM: %s, channels on %02X", m.pcm.enabled() ? "sounding" : "off", m.pcm.channelsOn());
     r.pcm = b;
     for (int i = 0; i < 8; ++i)
-        if (m.pcm.channelsOn() & (1 << i)) {
-            std::snprintf(b, sizeof b, ", ch%d at %04X", i, unsigned(m.pcm.position(i)));
-            r.pcm += b;
-        }
+        if (m.pcm.channelsOn() & (1 << i)) r.pcm += "\n    " + m.pcm.describe(i);
+    r.polls = "Main CPU reads lately (most often first):\n" + m.pollSummary(true) +
+              "Sub CPU reads lately (most often first):\n" + m.pollSummary(false);
     std::snprintf(b, sizeof b, "CD drive: %s, LBA %u; Word RAM %s, RET %d DMNA %d; comm flags main %02X sub %02X",
                   m.cdc.reading ? "reading" : "idle", m.cdc.lba, m.ga.mode1m ? "1M" : "2M", m.ga.ret ? 1 : 0,
                   m.ga.dmna ? 1 : 0, m.ga.mainFlag, m.ga.subFlag);
@@ -1553,6 +1672,7 @@ std::string describeRun(const RunReport& r) {
     if (!r.drive.empty()) s += "  " + r.drive + "\n";
     if (!r.video.empty()) s += "  " + r.video + "\n";
     if (!r.menuFinder.empty()) s += "\n" + r.menuFinder;
+    if (!r.polls.empty()) s += "\n" + r.polls;
     s += "\nEvents\n";
     for (size_t i = 0; i < r.events.size(); ++i) {
         if (r.eventsDropped && i == kEventsFirst) {

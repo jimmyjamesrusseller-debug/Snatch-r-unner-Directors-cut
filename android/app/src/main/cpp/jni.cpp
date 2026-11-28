@@ -144,6 +144,26 @@ Java_io_github_snatchrunner_NativeCore_setGun(JNIEnv*, jclass, jlong handle, jbo
     if (game) game->machine.setGun(connected, x, y, onScreen, trigger, start);
 }
 
+// Save states.
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_io_github_snatchrunner_NativeCore_saveState(JNIEnv* env, jclass, jlong handle) {
+    auto* game = reinterpret_cast<Game*>(handle);
+    std::vector<uint8_t> bytes;
+    if (game) bytes = game->machine.saveState();
+    jbyteArray out = env->NewByteArray(jsize(bytes.size()));
+    if (out) env->SetByteArrayRegion(out, 0, jsize(bytes.size()), reinterpret_cast<const jbyte*>(bytes.data()));
+    return out;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_snatchrunner_NativeCore_loadState(JNIEnv* env, jclass, jlong handle, jbyteArray data) {
+    auto* game = reinterpret_cast<Game*>(handle);
+    if (!game || !data) return JNI_FALSE;
+    std::vector<uint8_t> bytes(static_cast<size_t>(env->GetArrayLength(data)));
+    env->GetByteArrayRegion(data, 0, jsize(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
+    return game->machine.loadState(bytes) ? JNI_TRUE : JNI_FALSE;
+}
+
 // True while the game is using the light gun (shooting scenes).
 extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_snatchrunner_NativeCore_gunInUse(JNIEnv*, jclass, jlong handle) {

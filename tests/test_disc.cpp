@@ -628,3 +628,58 @@ TEST(machine_keeps_backup_ram) {
     }
     fs::remove_all(d);
 }
+
+// Save states: a snapshot taken mid-run, loaded into the same or a fresh machine, carries on
+// exactly as the original run (RAM, picture and sound). Uses the CPU/CD test programs above.
+TEST(machine_save_state_round_trip) {
+    fs::path d = tempDir("machine6");
+    auto user = buildDataTrack();
+    putWords(user[0], 0x200, kIp1);
+    putWords(user[1], 0x20, kSp1);
+    auto disc = machineDisc(d, user);
+    CHECK(disc != nullptr);
+    if (!disc) return;
+    auto fingerprint = [](SegaCd& m) {
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&](uint32_t v) { h = (h ^ v) * 1099511628211ull; };
+        for (uint32_t a = 0xFF0000; a < 0x1000000; a += 2) mix(mainWord(m, a));
+        for (uint32_t a = 0; a < 0x80000; a += 2) mix(subWord(m, a));
+        const uint32_t* fb = m.framebuffer();
+        for (int i = 0; i < SegaCd::kScreenWidth * SegaCd::kScreenHeight; ++i) mix(fb[i]);
+        size_t n = 0;
+        const int16_t* snd = m.audio(n);
+        for (size_t i = 0; i < n * 2; ++i) mix(uint16_t(snd[i]));
+        return h;
+    };
+    std::string err;
+    SegaCd a;
+    CHECK(a.loadBootPrograms(*disc, err));
+    for (int f = 0; f < 20; ++f) a.runFrame();  // mid CD read
+    std::vector<uint8_t> snap = a.saveState();
+    for (int f = 0; f < 40; ++f) a.runFrame();
+    uint64_t want = fingerprint(a);
+
+    CHECK(a.loadState(snap));
+    for (int f = 0; f < 40; ++f) a.runFrame();
+    CHECK_EQ(fingerprint(a), want);
+
+    SegaCd b;
+    CHECK(b.loadBootPrograms(*disc, err));
+    b.runFrame();
+    CHECK(b.loadState(snap));
+    for (int f = 0; f < 40; ++f) b.runFrame();
+    CHECK_EQ(fingerprint(b), want);
+    CHECK_EQ(subWord(b, 0x9002), subWord(a, 0x9002));
+
+    // Damaged snapshots are refused and change nothing.
+    std::vector<uint8_t> bad = snap;
+    bad[bad.size() / 2] ^= 1;
+    uint64_t before = fingerprint(b);
+    CHECK(!b.loadState(bad));
+    bad = snap;
+    bad.resize(bad.size() - 1);
+    CHECK(!b.loadState(bad));
+    CHECK(!b.loadState({}));
+    CHECK_EQ(fingerprint(b), before);
+    fs::remove_all(d);
+}

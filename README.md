@@ -35,6 +35,11 @@ aims and shoots there. A tap off the picture, or with a second finger, shoots of
 (reload). The gun can be switched off in the Back menu. Saved games (the console's backup RAM)
 are stored in the app's own storage and come back on the next start.
 
+Save states: the Back menu can save and load a snapshot of the whole machine, and the app keeps
+two autosaves (every 2 minutes of play). States leave the in-game saves alone. The Back report
+also lists what each CPU has been reading lately and the PCM channel settings, to find what the
+game is waiting for when it seems stuck.
+
 ## Android
 
 The app in `android/` builds the same C++ core with the NDK. Each CI run uploads a debug APK named

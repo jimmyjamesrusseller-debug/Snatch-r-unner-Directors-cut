@@ -42,6 +42,7 @@ class GameActivity : Activity() {
         }
         session = s
         loadSaves(s.handle)
+        autosaves().firstOrNull()?.let { nextAuto = if (it.name.startsWith(AUTO_A)) AUTO_B else AUTO_A }
         val pixels = IntArray(GameView.SCREEN_W * GameView.SCREEN_H)
         var next = System.nanoTime()
         var frame = 0L
@@ -62,6 +63,7 @@ class GameActivity : Activity() {
                 w
             }
             if (++frame % 30 == 0L) storeSaves(s.handle)
+            if (frame % AUTOSAVE_FRAMES == 0L) autosave(s.handle)
             view.present(pixels, width)
             if (width == 0) {
                 val report = synchronized(core) { NativeCore.gameReport(s.handle) }
@@ -115,9 +117,33 @@ class GameActivity : Activity() {
         if (menuOpen) return
         menuOpen = true
         val report = synchronized(core) { NativeCore.gameReport(s.handle) }
-        AlertDialog.Builder(this)
+        var dialog: AlertDialog? = null
+        val actions = listOf(
+            getString(R.string.save_state) to { saveStateNow(s.handle) },
+            getString(R.string.load_state) to { loadStateFile(s.handle, stateFile(QUICK)) },
+            getString(R.string.load_autosave, age(autosaves().getOrNull(0))) to {
+                loadStateFile(s.handle, autosaves().getOrNull(0))
+            },
+            getString(R.string.load_older_autosave, age(autosaves().getOrNull(1))) to {
+                loadStateFile(s.handle, autosaves().getOrNull(1))
+            },
+        )
+        val menu = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            for ((label, action) in actions) addView(android.widget.Button(this@GameActivity).apply {
+                text = label
+                isAllCaps = false
+                setOnClickListener {
+                    action()
+                    dialog?.dismiss()
+                    menuOpen = false
+                }
+            })
+            addView(reportView(report))
+        }
+        dialog = AlertDialog.Builder(this)
             .setTitle(R.string.paused)
-            .setView(reportView(report))
+            .setView(menu)
             .setPositiveButton(R.string.resume) { _, _ -> menuOpen = false }
             .setNegativeButton(R.string.quit) { _, _ -> finish() }
             .setNeutralButton(if (view.gunEnabled) R.string.gun_off else R.string.gun_on) { _, _ ->
@@ -127,6 +153,60 @@ class GameActivity : Activity() {
             }
             .setOnCancelListener { menuOpen = false }
             .show()
+    }
+
+    // Save states: one quick slot plus two autosaves (every 2 minutes of play, oldest replaced).
+    // They are full machine snapshots in app storage, for this disc and this app's state format.
+    private fun stateFile(name: String) = File(filesDir, "$name.snrstate")
+    private fun autosaves(): List<File> =
+        listOf(stateFile(AUTO_A), stateFile(AUTO_B)).filter { it.exists() }.sortedByDescending { it.lastModified() }
+
+    private fun age(f: File?): String {
+        if (f == null) return getString(R.string.none)
+        val min = (System.currentTimeMillis() - f.lastModified()) / 60_000
+        return if (min < 1) getString(R.string.just_now) else getString(R.string.minutes_ago, min)
+    }
+
+    private fun writeAtomically(f: File, data: ByteArray) {
+        val tmp = File(f.path + ".tmp")
+        tmp.outputStream().use { out ->
+            out.write(data)
+            out.fd.sync()
+        }
+        if (!tmp.renameTo(f)) throw java.io.IOException("rename failed")
+    }
+
+    private fun saveStateNow(handle: Long) {
+        val data = synchronized(core) { NativeCore.saveState(handle) }
+        val ok = try { writeAtomically(stateFile(QUICK), data); true } catch (e: Exception) { false }
+        toast(if (ok) getString(R.string.state_saved) else getString(R.string.state_save_failed))
+    }
+
+    private fun loadStateFile(handle: Long, f: File?) {
+        if (f == null || !f.exists()) return toast(getString(R.string.no_state))
+        val ok = try {
+            val data = f.readBytes()
+            synchronized(core) { NativeCore.loadState(handle, data) }
+        } catch (e: Exception) {
+            false
+        }
+        toast(if (ok) getString(R.string.state_loaded) else getString(R.string.state_load_failed))
+    }
+
+    // Called on the emulation thread every AUTOSAVE_FRAMES; the file is written on another thread.
+    private val autosaveWriter = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private var nextAuto = AUTO_A
+    private fun autosave(handle: Long) {
+        val data = synchronized(core) { NativeCore.saveState(handle) }
+        val f = stateFile(nextAuto)
+        nextAuto = if (nextAuto == AUTO_A) AUTO_B else AUTO_A
+        autosaveWriter.execute {
+            try { writeAtomically(f, data) } catch (e: Exception) { /* keep playing; the other slot remains */ }
+        }
+    }
+
+    private fun toast(msg: String) = runOnUiThread {
+        android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show()
     }
 
     private fun showText(title: String, body: String) {
@@ -173,6 +253,10 @@ class GameActivity : Activity() {
         const val EXTRA_TREE = "tree"
         private const val PREFS = "settings"
         private const val PREF_GUN = "lightGun"
+        private const val QUICK = "state-quick"
+        private const val AUTO_A = "state-auto-1"
+        private const val AUTO_B = "state-auto-2"
+        private const val AUTOSAVE_FRAMES = 60L * 60 * 2  // 2 minutes of play
         private const val FRAME_NS = 16_683_333L  // 59.94 frames per second (NTSC)
     }
 }

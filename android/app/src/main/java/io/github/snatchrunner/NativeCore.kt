@@ -36,6 +36,14 @@ object NativeCore {
     external fun setGun(handle: Long, connected: Boolean, x: Int, y: Int, onScreen: Boolean, trigger: Boolean,
                         start: Boolean)
 
+    /** A snapshot of the whole machine (save state). */
+    @JvmStatic
+    external fun saveState(handle: Long): ByteArray
+
+    /** Restores a snapshot from [saveState]. False (nothing changed) if it does not fit. */
+    @JvmStatic
+    external fun loadState(handle: Long, data: ByteArray): Boolean
+
     /** True while the game is using the light gun (shooting scenes). */
     @JvmStatic
     external fun gunInUse(handle: Long): Boolean
