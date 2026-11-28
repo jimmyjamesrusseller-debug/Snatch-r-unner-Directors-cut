@@ -2,6 +2,7 @@
 #include <jni.h>
 
 #include <algorithm>
+#include <memory>
 #include <cctype>
 #include <string>
 #include <utility>
@@ -37,12 +38,11 @@ std::string fullReport(const snr::Disc* disc, std::string err) {
     return snr::describeRun(machine.run(1800)) + "\n" + report;
 }
 
-}  // namespace
 
-// names[i] is a file's display name in the picked folder; fds[i] an open read-only descriptor.
-extern "C" JNIEXPORT jstring JNICALL
-Java_io_github_snatchrunner_NativeCore_inspectDisc(JNIEnv* env, jclass, jstring cueText,
-                                                   jobjectArray names, jintArray fds) {
+// Builds a disc from a cue sheet and open descriptors. names[i] is a file's display name in the
+// picked folder; fds[i] an open read-only descriptor, which must stay open while the disc is used.
+std::unique_ptr<snr::Disc> discFromCue(JNIEnv* env, jstring cueText, jobjectArray names, jintArray fds,
+                                       std::string& err) {
     std::vector<std::pair<std::string, std::string>> files;  // lower-case name -> "fd:N"
     jsize n = env->GetArrayLength(names);
     std::vector<jint> fdv(static_cast<size_t>(n));
@@ -59,9 +59,31 @@ Java_io_github_snatchrunner_NativeCore_inspectDisc(JNIEnv* env, jclass, jstring 
         for (auto& f : files) if (f.first == want) return f.second;
         return std::string();
     };
+    return snr::Disc::fromCueText(jstr(env, cueText), resolve, err);
+}
 
+// A running game: the disc and the machine.
+struct Game {
+    std::unique_ptr<snr::Disc> disc;
+    snr::SegaCd machine;
+};
+std::string g_lastError;
+
+jlong startGame(std::unique_ptr<snr::Disc> disc, std::string err) {
+    if (!disc) { g_lastError = "Could not open the disc: " + err; return 0; }
+    auto game = std::make_unique<Game>();
+    game->disc = std::move(disc);
+    if (!game->machine.loadBootPrograms(*game->disc, err)) { g_lastError = "Could not start: " + err; return 0; }
+    return reinterpret_cast<jlong>(game.release());
+}
+
+}  // namespace
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_io_github_snatchrunner_NativeCore_inspectDisc(JNIEnv* env, jclass, jstring cueText,
+                                                   jobjectArray names, jintArray fds) {
     std::string err;
-    auto disc = snr::Disc::fromCueText(jstr(env, cueText), resolve, err);
+    auto disc = discFromCue(env, cueText, names, fds, err);
     return env->NewStringUTF(fullReport(disc.get(), err).c_str());
 }
 
@@ -71,4 +93,50 @@ Java_io_github_snatchrunner_NativeCore_inspectChd(JNIEnv* env, jclass, jint fd) 
     std::string err;
     auto disc = snr::Disc::openChd("fd:" + std::to_string(fd), err);
     return env->NewStringUTF(fullReport(disc.get(), err).c_str());
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_io_github_snatchrunner_NativeCore_openGame(JNIEnv* env, jclass, jstring cueText, jobjectArray names,
+                                                jintArray fds) {
+    std::string err;
+    auto disc = discFromCue(env, cueText, names, fds, err);
+    return startGame(std::move(disc), err);
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_io_github_snatchrunner_NativeCore_openGameChd(JNIEnv*, jclass, jint fd) {
+    std::string err;
+    auto disc = snr::Disc::openChd("fd:" + std::to_string(fd), err);
+    return startGame(std::move(disc), err);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_io_github_snatchrunner_NativeCore_lastError(JNIEnv* env, jclass) {
+    return env->NewStringUTF(g_lastError.c_str());
+}
+
+// Runs one frame with the given pad buttons and copies the picture (320 x 224 ARGB) into pixels.
+// Returns the active width (320 or 256), or 0 once the game has stopped.
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_snatchrunner_NativeCore_runFrame(JNIEnv* env, jclass, jlong handle, jint pad, jintArray pixels) {
+    auto* game = reinterpret_cast<Game*>(handle);
+    if (!game) return 0;
+    game->machine.setPad(static_cast<uint8_t>(pad));
+    game->machine.runFrame();
+    constexpr jsize kPixels = snr::SegaCd::kScreenWidth * snr::SegaCd::kScreenHeight;
+    if (env->GetArrayLength(pixels) >= kPixels)
+        env->SetIntArrayRegion(pixels, 0, kPixels, reinterpret_cast<const jint*>(game->machine.framebuffer()));
+    return game->machine.running() ? game->machine.frameWidth() : 0;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_io_github_snatchrunner_NativeCore_gameReport(JNIEnv* env, jclass, jlong handle) {
+    auto* game = reinterpret_cast<Game*>(handle);
+    if (!game) return env->NewStringUTF("");
+    return env->NewStringUTF(snr::describeRun(game->machine.report()).c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_snatchrunner_NativeCore_closeGame(JNIEnv*, jclass, jlong handle) {
+    delete reinterpret_cast<Game*>(handle);
 }

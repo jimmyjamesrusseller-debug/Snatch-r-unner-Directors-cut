@@ -467,3 +467,28 @@ TEST(machine_reports_where_cpus_stop) {
     if (g_failures || std::getenv("SNR_SHOW_RUN")) std::fprintf(stderr, "%s", describeRun(r).c_str());
     fs::remove_all(d);
 }
+
+TEST(machine_reads_the_pad) {
+    fs::path d = tempDir("machine3");
+    auto user = buildDataTrack();
+    // move.b #$40,$A10009 (TH is an output); move.b #$40,$A10003 (TH high); move.b $A10003,$FF1000;
+    // move.b #0,$A10003 (TH low); move.b $A10003,$FF1001; loop: bra.s loop
+    putWords(user[0], 0x200, {0x13fc, 0x0040, 0x00a1, 0x0009, 0x13fc, 0x0040, 0x00a1, 0x0003, 0x13f9,
+                              0x00a1, 0x0003, 0x00ff, 0x1000, 0x13fc, 0x0000, 0x00a1, 0x0003, 0x13f9,
+                              0x00a1, 0x0003, 0x00ff, 0x1001, 0x60fe});
+    putWords(user[1], 0x20, {0x0008, 0x0008, 0x0008, 0x0008, 0x60fe});
+    auto disc = machineDisc(d, user);
+    CHECK(disc != nullptr);
+    if (!disc) return;
+    SegaCd m;
+    std::string err;
+    CHECK(m.loadBootPrograms(*disc, err));
+    m.setPad(SegaCd::kPadUp | SegaCd::kPadC | SegaCd::kPadStart);
+    m.runFrame();
+    CHECK_EQ(m.mainRead8(0xFF1000), uint8_t(0x5E));  // TH high: C and Up read low
+    CHECK_EQ(m.mainRead8(0xFF1001), uint8_t(0x12));  // TH low: Start and Up low, bits 2-3 always low
+    CHECK(m.running());
+    CHECK_EQ(m.frameWidth(), 256);  // registers still zero: H32
+    CHECK_EQ(m.framebuffer()[0], 0xFF000000u);
+    fs::remove_all(d);
+}
