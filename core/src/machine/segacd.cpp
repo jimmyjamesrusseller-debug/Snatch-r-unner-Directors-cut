@@ -1,6 +1,7 @@
 #include "snr/segacd.h"
 
 #include "cpu.h"
+#include "pcm.h"
 #include "snr/iso9660.h"
 #include "snr/segacd_header.h"
 #include "vdp.h"
@@ -30,6 +31,7 @@ constexpr uint64_t kSubClock = 12500000;
 constexpr uint64_t kSectorCycles = kSubClock / 75;   // 1x drive: 75 sectors per second
 constexpr uint64_t kSeekCycles = kSubClock * 3 / 10;
 constexpr uint64_t kTimerTick = 384;        // sub timer unit, 30.72 us
+constexpr size_t kEventsKept = 120, kEventsFirst = 30;
 
 // Stand-in BIOS layout. The addresses the game calls are fixed by the real BIOS; the code
 // behind them is ours.
@@ -138,7 +140,8 @@ struct SegaCd::Impl {
     std::vector<uint8_t> prgRam = std::vector<uint8_t>(kPrgRamSize);
     std::vector<uint8_t> wordRam = std::vector<uint8_t>(kWordRamSize);
     std::vector<uint8_t> z80Ram = std::vector<uint8_t>(0x2000);
-    std::vector<uint8_t> pcmRam = std::vector<uint8_t>(0x10000);
+    Pcm pcm;
+    uint64_t pcmTime = 0;  // sub CPU time the PCM chip has run to
     std::vector<uint8_t> backupRam = std::vector<uint8_t>(0x2000);
     Vdp vdp;
 
@@ -202,8 +205,6 @@ struct SegaCd::Impl {
     uint8_t pad = 0;               // buttons held, SegaCd::kPad* bits
     std::vector<uint32_t> fb = std::vector<uint32_t>(size_t(SegaCd::kScreenWidth) * SegaCd::kScreenHeight, 0xFF000000u);
     int fbWidth = 320;
-    uint8_t pcmBank = 0, pcmChannel = 0;
-    uint8_t pcmRegs[8][8] = {};
     uint64_t ymWrites = 0, psgWrites = 0;
 
     // Scheduling.
@@ -244,7 +245,6 @@ struct SegaCd::Impl {
 
     // ---------------------------------------------------------------- reporting helpers
     void event(const char* fmt, ...) {
-        if (rep.events.size() >= 80) return;
         char b[160];
         va_list ap;
         va_start(ap, fmt);
@@ -252,6 +252,11 @@ struct SegaCd::Impl {
         va_end(ap);
         char line[200];
         std::snprintf(line, sizeof line, "f%-5u %s", frame, b);
+        // Keep the first events (boot) and the latest ones (where a long run ended up).
+        if (rep.events.size() >= kEventsKept) {
+            rep.events.erase(rep.events.begin() + kEventsFirst);
+            ++rep.eventsDropped;
+        }
         rep.events.push_back(line);
     }
     // Logs an event only the first time this key is seen.
@@ -490,21 +495,20 @@ struct SegaCd::Impl {
         return 0;
     }
 
+    // Brings the PCM chip up to the sub CPU's time, so the play positions it reports are current.
+    void pcmSync() {
+        uint64_t n = (subTime - pcmTime) / Pcm::kCyclesPerSample;
+        if (!n) return;
+        pcm.run(n, nullptr);
+        pcmTime += n * Pcm::kCyclesPerSample;
+    }
     uint8_t pcmRead8(uint32_t a) {
-        uint32_t i = (a >> 1) & 0x1FFF;
-        if (i >= 0x1000) return pcmRam[pcmBank * 0x1000u + (i & 0xFFF)];
-        return 0;  // channel address counters: playback is not emulated yet
+        pcmSync();
+        return pcm.read((a >> 1) & 0x1FFF);
     }
     void pcmWrite8(uint32_t a, uint8_t v) {
-        uint32_t i = (a >> 1) & 0x1FFF;
-        if (i >= 0x1000) { pcmRam[pcmBank * 0x1000u + (i & 0xFFF)] = v; return; }
-        i &= 0x1F;
-        if (i == 7) {
-            if (v & 0x40) pcmChannel = v & 7;
-            else pcmBank = v & 0x0F;
-        } else if (i < 7) {
-            pcmRegs[pcmChannel][i] = v;
-        }
+        pcmSync();
+        pcm.write((a >> 1) & 0x1FFF, v);
     }
 
     uint8_t subGaRead8(uint32_t o) {
@@ -836,7 +840,8 @@ struct SegaCd::Impl {
                 return;
             case 4: {  // PCM wave RAM (current bank)
                 uint32_t dst = (uint32_t(ga.dmaAddr) << 2) & 0xFFF;
-                for (int i = 0; i < 2048; ++i) pcmRam[pcmBank * 0x1000u + ((dst + i) & 0xFFF)] = cdc.buf[i];
+                uint8_t* bank = pcm.bankRam();
+                for (int i = 0; i < 2048; ++i) bank[(dst + i) & 0xFFF] = cdc.buf[i];
                 ga.dmaAddr = uint16_t(ga.dmaAddr + 2048 / 4);
                 break;
             }
@@ -1045,7 +1050,8 @@ struct SegaCd::Impl {
         z80BusReq = false;
         std::memset(ioData, 0, sizeof ioData);
         std::memset(ioCtrl, 0, sizeof ioCtrl);
-        pcmBank = pcmChannel = 0;
+        pcm.reset();
+        pcmTime = 0;
         mainTime = subTime = lineStartMain = 0;
         vintAt = 0;
         vintArmed = mainYield = lastDisplay = false;
@@ -1149,6 +1155,7 @@ struct SegaCd::Impl {
             lastDisplay = vdp.displayEnabled();
             event("display turned %s", lastDisplay ? "on" : "off");
         }
+        pcmSync();
         ++frame;
     }
 
@@ -1249,13 +1256,25 @@ RunReport SegaCd::report() {
         r.cdAudio = std::string(m.cdda.paused ? "paused" : "playing") + ", track " + std::to_string(m.cdda.track);
     else
         r.cdAudio = "stopped";
+    char b[160];
+    std::snprintf(b, sizeof b, "PCM: %s, channels on %02X", m.pcm.enabled() ? "sounding" : "off", m.pcm.channelsOn());
+    r.pcm = b;
+    for (int i = 0; i < 8; ++i)
+        if (m.pcm.channelsOn() & (1 << i)) {
+            std::snprintf(b, sizeof b, ", ch%d at %04X", i, unsigned(m.pcm.position(i)));
+            r.pcm += b;
+        }
+    std::snprintf(b, sizeof b, "CD drive: %s, LBA %u; Word RAM %s, RET %d DMNA %d; comm flags main %02X sub %02X",
+                  m.cdc.reading ? "reading" : "idle", m.cdc.lba, m.ga.mode1m ? "1M" : "2M", m.ga.ret ? 1 : 0,
+                  m.ga.dmna ? 1 : 0, m.ga.mainFlag, m.ga.subFlag);
+    r.drive = b;
     return r;
 }
 
 std::string describeRun(const RunReport& r) {
     char b[200];
     std::string s;
-    std::snprintf(b, sizeof b, "Boot run: %u frames (%.1f s of game time)\n", r.frames, r.frames / 60.0);
+    std::snprintf(b, sizeof b, "Run: %u frames (%.1f s of game time)\n", r.frames, r.frames / 60.0);
     s += b;
     s += "  IP " + std::to_string(r.ipLoadSize) + " bytes, SP " + std::to_string(r.spLoadSize) + " bytes\n";
     s += "  SP entries:";
@@ -1288,8 +1307,16 @@ std::string describeRun(const RunReport& r) {
         }
         s += "\n";
     }
+    if (!r.pcm.empty()) s += "  " + r.pcm + "\n";
+    if (!r.drive.empty()) s += "  " + r.drive + "\n";
     s += "\nEvents\n";
-    for (const std::string& e : r.events) s += "  " + e + "\n";
+    for (size_t i = 0; i < r.events.size(); ++i) {
+        if (r.eventsDropped && i == kEventsFirst) {
+            std::snprintf(b, sizeof b, "  ... %u more ...\n", r.eventsDropped);
+            s += b;
+        }
+        s += "  " + r.events[i] + "\n";
+    }
     for (const CpuReport* c : {&r.main, &r.sub}) {
         if (!c->unmapped.empty()) {
             s += "\nUnemulated " + c->name + " accesses\n";
