@@ -33,7 +33,7 @@ Java_io_github_snatchrunner_NativeCore_inspectDisc(JNIEnv* env, jclass, jstring 
                                                    jobjectArray names, jintArray fds) {
     std::vector<std::pair<std::string, std::string>> files;  // lower-case name -> fd path
     jsize n = env->GetArrayLength(names);
-    std::vector<jint> fdv(size_t(n));
+    std::vector<jint> fdv(static_cast<size_t>(n));
     env->GetIntArrayRegion(fds, 0, n, fdv.data());
     for (jsize i = 0; i < n; ++i) {
         auto name = static_cast<jstring>(env->GetObjectArrayElement(names, i));
