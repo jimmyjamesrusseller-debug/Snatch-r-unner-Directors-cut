@@ -27,6 +27,9 @@ The app in `android/` builds the same C++ core with the NDK. Each CI run uploads
 *Choose disc folder*, and pick the folder that holds your `.cue` and `.bin` files. The app
 reads them in place through Android's file picker and reports what it finds.
 
+Debug APKs are signed with the fixed key in `android/keystore/debug.keystore`, so a newer
+build installs over an older one. That key is public and only for debug builds.
+
 To build it yourself you need Android Studio or the Android SDK with NDK and CMake:
 
 ```

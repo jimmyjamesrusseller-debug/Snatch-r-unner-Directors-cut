@@ -25,7 +25,21 @@ android {
         }
     }
 
+    signingConfigs {
+        getByName("debug") {
+            // A fixed debug key kept in the repo, so each new debug APK installs over the
+            // last one instead of needing an uninstall. Not for store releases.
+            storeFile = file("../keystore/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
         }
