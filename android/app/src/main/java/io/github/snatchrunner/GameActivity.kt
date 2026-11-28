@@ -14,10 +14,12 @@ import kotlin.concurrent.thread
 class GameActivity : Activity() {
 
     private lateinit var view: GameView
-    private var session: DiscFolder.Session? = null
+    @Volatile private var session: DiscFolder.Session? = null
     private var worker: Thread? = null
     @Volatile private var running = false
     @Volatile private var paused = false
+    @Volatile private var menuOpen = false
+    private val core = Any()  // guards native calls on the game, from the emulation and UI threads
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -40,15 +42,15 @@ class GameActivity : Activity() {
         val pixels = IntArray(GameView.SCREEN_W * GameView.SCREEN_H)
         var next = System.nanoTime()
         while (running) {
-            if (paused) {
+            if (paused || menuOpen) {
                 Thread.sleep(50)
                 next = System.nanoTime()
                 continue
             }
-            val width = NativeCore.runFrame(s.handle, view.pad, pixels)
+            val width = synchronized(core) { NativeCore.runFrame(s.handle, view.pad, pixels) }
             view.present(pixels, width)
             if (width == 0) {
-                val report = NativeCore.gameReport(s.handle)
+                val report = synchronized(core) { NativeCore.gameReport(s.handle) }
                 runOnUiThread { showText("The game stopped", report) }
                 break
             }
@@ -59,8 +61,33 @@ class GameActivity : Activity() {
         }
     }
 
+    /** Back pauses the game and shows what the machine is doing, with the choice to go on or quit. */
+    @Deprecated("Still delivered for this app's target SDK; kept for Android 8-12.")
+    override fun onBackPressed() {
+        val s = session ?: return finish()
+        if (menuOpen) return
+        menuOpen = true
+        val report = synchronized(core) { NativeCore.gameReport(s.handle) }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.paused)
+            .setView(reportView(report))
+            .setPositiveButton(R.string.resume) { _, _ -> menuOpen = false }
+            .setNegativeButton(R.string.quit) { _, _ -> finish() }
+            .setOnCancelListener { menuOpen = false }
+            .show()
+    }
+
     private fun showText(title: String, body: String) {
         if (isFinishing) return
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(reportView(body))
+            .setPositiveButton(android.R.string.ok) { _, _ -> finish() }
+            .setOnCancelListener { finish() }
+            .show()
+    }
+
+    private fun reportView(body: String): ScrollView {
         val tv = TextView(this).apply {
             typeface = Typeface.MONOSPACE
             textSize = 11f
@@ -69,12 +96,7 @@ class GameActivity : Activity() {
             val pad = (12 * resources.displayMetrics.density).toInt()
             setPadding(pad, pad, pad, pad)
         }
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setView(ScrollView(this).apply { addView(tv) })
-            .setPositiveButton(android.R.string.ok) { _, _ -> finish() }
-            .setOnCancelListener { finish() }
-            .show()
+        return ScrollView(this).apply { addView(tv) }
     }
 
     override fun onPause() {

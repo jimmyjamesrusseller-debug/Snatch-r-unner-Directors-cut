@@ -14,6 +14,7 @@ add_library(snr_core STATIC
   src/disc.cpp
   src/file_io.cpp
   src/iso9660.cpp
+  src/machine/pcm.cpp
   src/machine/segacd.cpp
   src/machine/vdp.cpp
   src/report.cpp
