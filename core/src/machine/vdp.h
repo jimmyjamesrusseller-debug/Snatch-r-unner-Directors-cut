@@ -1,0 +1,63 @@
+// Mega Drive VDP: registers, VRAM/CRAM/VSRAM, the two ports, DMA, status and interrupts.
+// Drawing the picture is a separate step (not here yet).
+#pragma once
+
+#include <cstdint>
+#include <functional>
+
+namespace snr {
+
+class Vdp {
+public:
+    static constexpr int kLines = 262;        // NTSC
+    static constexpr int kActiveLines = 224;  // V28 mode
+
+    void reset();
+
+    // Ports, as seen by the main CPU at $C00000-$C0000F (word access).
+    uint16_t readData();
+    void writeData(uint16_t v);
+    uint16_t readControl();
+    void writeControl(uint16_t v);
+    uint16_t hvCounter(int cycleInLine, int cyclesPerLine) const;
+
+    // Called by the machine at the start of each scanline.
+    void startLine(int line);
+    // Called when the V-blank interrupt is raised (a little after V-blank starts).
+    void raiseVint() { vintPending_ = true; }
+
+    // Highest interrupt level the VDP is asserting (6 = V-int, 4 = H-int, 0 = none).
+    int irqLevel() const;
+    void acknowledge(int level);
+
+    bool displayEnabled() const { return reg_[1] & 0x40; }
+    uint8_t reg(int i) const { return reg_[i & 31]; }
+    uint64_t portWrites() const { return portWrites_; }
+    uint64_t dmaCount() const { return dmaCount_; }
+
+    // Reads a word from the main CPU's address space for 68000 -> VDP DMA.
+    std::function<uint16_t(uint32_t)> dmaRead;
+
+    uint8_t vram[0x10000] = {};
+    uint16_t cram[64] = {};
+    uint16_t vsram[40] = {};
+
+private:
+    void writeTarget(uint16_t v);
+    void runDma();
+
+    uint8_t reg_[32] = {};
+    bool pending_ = false;      // first half of a two-word command was written
+    uint8_t code_ = 0;          // CD5-CD0
+    uint16_t addr_ = 0;
+    bool fillPending_ = false;  // DMA fill waits for the next data port write
+    bool vblank_ = false;
+    bool vintPending_ = false;
+    bool hintPending_ = false;
+    int hcounter_ = 0;
+    int line_ = 0;
+    uint64_t portWrites_ = 0;
+    uint64_t dmaCount_ = 0;
+};
+
+}  // namespace snr

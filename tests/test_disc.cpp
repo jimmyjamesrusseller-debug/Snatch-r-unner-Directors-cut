@@ -361,17 +361,40 @@ std::unique_ptr<Disc> machineDisc(const fs::path& d, std::vector<Sector> user) {
     return Disc::openCue((d / "m.cue").string(), err);
 }
 
+
+// The test programs below were assembled with GNU as (m68k-linux-gnu-as -m68000); the source
+// is in the comments.
+
+// Main: jsr $364; lea vint(pc),a1; jsr $368; move.w #$8174,$C00004 (display, V-int, DMA on);
+// move.w #$1234,$A12010; move.w #$2000,sr; loop: bra.s loop
+// vint: addq.w #1,$FFE020; move.b #1,$A12000 (sub level 2); rte
+const std::initializer_list<uint16_t> kIp1 = {
+    0x4eb9, 0x0000, 0x0364, 0x43fa, 0x001e, 0x4eb9, 0x0000, 0x0368, 0x33fc, 0x8174, 0x00c0, 0x0004,
+    0x33fc, 0x1234, 0x00a1, 0x2010, 0x46fc, 0x2000, 0x60fe, 0x5279, 0x00ff, 0xe020, 0x13fc, 0x0001,
+    0x00a1, 0x2000, 0x4e73};
+// Sub, at $6020: entry table (init, main, int2, user), then
+// init: move.b #5,$FF8004 (CDC to PRG-RAM); move.w #$1000,$FF800A ($8000 >> 3); lea readn(pc),a0;
+//   ROMREADN; 1: CDCSTAT, bcs 1b; CDCREAD, bcs 1b; 2: btst #7,$FF8004 (EDT), beq 2b; CDCACK; rts
+// main: jsr $5F10 (_WAITVSYNC); addq.w #1,$9000; move.w $FF8010,$FF8020; rts
+// int2: addq.w #1,$9002; rts.  user: rts.  readn: dc.l 16, 1
+const std::initializer_list<uint16_t> kSp1 = {
+    0x0008, 0x0054, 0x006c, 0x0074, 0x13fc, 0x0005, 0x00ff, 0x8004, 0x33fc, 0x1000, 0x00ff, 0x800a,
+    0x41fa, 0x005c, 0x303c, 0x0020, 0x4eb9, 0x0000, 0x5f22, 0x303c, 0x008a, 0x4eb9, 0x0000, 0x5f22,
+    0x65f4, 0x303c, 0x008b, 0x4eb9, 0x0000, 0x5f22, 0x65e8, 0x0839, 0x0007, 0x00ff, 0x8004, 0x67f6,
+    0x303c, 0x008d, 0x4eb9, 0x0000, 0x5f22, 0x4e75, 0x4eb9, 0x0000, 0x5f10, 0x5279, 0x0000, 0x9000,
+    0x33f9, 0x00ff, 0x8010, 0x00ff, 0x8020, 0x4e75, 0x5279, 0x0000, 0x9002, 0x4e75, 0x4e75, 0x0000,
+    0x0010, 0x0000, 0x0001};
+
+uint16_t mainWord(SegaCd& m, uint32_t a) { return uint16_t(m.mainRead8(a) << 8 | m.mainRead8(a + 1)); }
+uint16_t subWord(SegaCd& m, uint32_t a) { return uint16_t(m.subRead8(a) << 8 | m.subRead8(a + 1)); }
+
 }  // namespace
 
-TEST(machine_boot_probe) {
+TEST(machine_runs_both_cpus_with_stand_in_bios) {
     fs::path d = tempDir("machine");
     auto user = buildDataTrack();  // header: IP 0x200 + 0x600 bytes, SP 0x800 + 0x1000 bytes
-    // IP at disc 0x200 -> $FF0000: moveq #5,d0; move.l d0,($FF1000).l; jmp ($000364).l
-    putWords(user[0], 0x200, {0x7005, 0x23C0, 0x00FF, 0x1000, 0x4EF9, 0x0000, 0x0364});
-    // SP at disc 0x800 -> $6000. Entry table at $6020: init = $6020 + $10 = $6030.
-    putWords(user[1], 0x20, {0x0010, 0x0020, 0x0030, 0x0040});
-    // $6030: move.w #$1234,($FF8020).l (gate array); jmp ($005F10).l (sub BIOS)
-    putWords(user[1], 0x30, {0x33FC, 0x1234, 0x00FF, 0x8020, 0x4EF9, 0x0000, 0x5F10});
+    putWords(user[0], 0x200, kIp1);
+    putWords(user[1], 0x20, kSp1);
     auto disc = machineDisc(d, user);
     CHECK(disc != nullptr);
     if (!disc) return;
@@ -379,47 +402,68 @@ TEST(machine_boot_probe) {
     SegaCd m;
     std::string err;
     CHECK(m.loadBootPrograms(*disc, err));
-    BootProbe p = m.probeBoot(1000);
-    CHECK_EQ(p.ipLoadSize, 0x600u);
-    CHECK_EQ(p.spLoadSize, 0x1000u);
-    CHECK_EQ(p.spEntries[0], 0x6030u);
-    CHECK_EQ(p.spEntries[3], 0x6060u);
+    RunReport r = m.run(60);
+    CHECK_EQ(r.frames, 60u);
+    CHECK_EQ(r.spEntries[0], 0x6028u);
+    CHECK_EQ(r.spEntries[1], 0x6074u);
+    CHECK_EQ(r.spEntries[2], 0x608Cu);
+    CHECK(!r.main.stopped);
+    CHECK(!r.sub.stopped);
 
-    CHECK_EQ(p.main.instructions, uint64_t(3));
-    CHECK_EQ(p.main.pc, 0x364u);
-    CHECK_EQ(p.main.stopReason, std::string("BIOS call at $000364"));
-    CHECK_EQ(m.mainRead8(0xFF1003), uint8_t(5));  // move.l stored d0 big-endian
+    // One V-int per frame once enabled (it is enabled during the first frame).
+    uint16_t vints = mainWord(m, 0xFFE020);
+    CHECK(vints >= 59 && vints <= 60);
+    // The sub's int2 runs once per V-int after the SP init finished its CD read (~0.31 s).
+    uint16_t int2 = subWord(m, 0x9002);
+    CHECK(int2 >= 30 && int2 <= 60);
+    // SP main: one pass per V-blank through _WAITVSYNC.
+    uint16_t passes = subWord(m, 0x9000);
+    CHECK(passes >= 30 && passes <= 60);
+    CHECK(r.sub.state == "waiting for V-blank (_WAITVSYNC)");
+    // Sector 16 (the ISO volume descriptor) arrived in PRG-RAM at $8000 by DMA.
+    CHECK_EQ(m.subRead8(0x8000), uint8_t(1));
+    CHECK_EQ(m.subRead8(0x8001), uint8_t('C'));
+    CHECK_EQ(m.subRead8(0x8005), uint8_t('1'));
+    CHECK_EQ(r.cdReads, 1u);
+    CHECK_EQ(r.sectorsRead, 1u);
+    CHECK_EQ(r.cdbiosCalls[0x20], uint64_t(1));
+    CHECK_EQ(r.cdbiosCalls[0x8D], uint64_t(1));
+    // Main command word -> sub status word, through the gate array.
+    CHECK_EQ(mainWord(m, 0xA12010), uint16_t(0x1234));
+    CHECK_EQ(mainWord(m, 0xA12020), uint16_t(0x1234));
+    CHECK(r.displayOn);
 
-    CHECK_EQ(p.sub.startPc, 0x6030u);
-    CHECK_EQ(p.sub.instructions, uint64_t(2));
-    CHECK_EQ(p.sub.stopReason, std::string("BIOS call at $005F10"));
-    CHECK_EQ(m.mainRead8(0xA12020), uint8_t(0x12));  // gate array is shared by both CPUs
-    CHECK_EQ(m.mainRead8(0xA12021), uint8_t(0x34));
-
-    std::string report = describeBootProbe(p);
-    CHECK(report.find("main CPU: start $FF0000, 3 instructions") != std::string::npos);
+    std::string report = describeRun(r);
+    CHECK(report.find("main: V-int handler set to $FF0026") != std::string::npos);
+    CHECK(report.find("sub: CD read LBA 16, 1 sectors") != std::string::npos);
+    CHECK(report.find("main: BIOS licence screen call ($364), skipped") != std::string::npos);
+    CHECK(report.find("display turned on") != std::string::npos);
+    CHECK(report.find("bra.s") != std::string::npos || report.find("bra") != std::string::npos);
+    if (g_failures || std::getenv("SNR_SHOW_RUN")) std::fprintf(stderr, "%s", report.c_str());
     fs::remove_all(d);
 }
 
-TEST(machine_stops_on_unemulated_hardware) {
+TEST(machine_reports_where_cpus_stop) {
     fs::path d = tempDir("machine2");
     auto user = buildDataTrack();
-    // IP: move.w #$8104,($C00004).l  (a VDP register write; no VDP yet)
-    putWords(user[0], 0x200, {0x33FC, 0x8104, 0x00C0, 0x0004, 0x4E71});
-    putWords(user[1], 0x20, {0x0010});
-    putWords(user[1], 0x30, {0x60FE});  // bra.s * (spins)
+    // Main: move.w $400000,d0 (unemulated, logged); illegal
+    putWords(user[0], 0x200, {0x3039, 0x0040, 0x0000, 0x4afc});
+    // Sub: entry table all -> init: jmp $3000 (BIOS area, no stand-in there)
+    putWords(user[1], 0x20, {0x0008, 0x0008, 0x0008, 0x0008, 0x4ef9, 0x0000, 0x3000});
     auto disc = machineDisc(d, user);
     CHECK(disc != nullptr);
     if (!disc) return;
     SegaCd m;
     std::string err;
     CHECK(m.loadBootPrograms(*disc, err));
-    BootProbe p = m.probeBoot(500);
-    CHECK_EQ(p.main.instructions, uint64_t(1));
-    CHECK_EQ(p.main.stopReason, std::string("unemulated hardware access"));
-    CHECK_EQ(p.main.unmapped.size(), size_t(1));
-    if (!p.main.unmapped.empty()) CHECK_EQ(p.main.unmapped[0], std::string("$C00004"));
-    CHECK_EQ(p.sub.instructions, uint64_t(500));
-    CHECK_EQ(p.sub.stopReason, std::string("still running after the instruction limit"));
+    RunReport r = m.run(5);
+    CHECK(r.main.stopped);
+    CHECK_EQ(r.main.state, std::string("illegal instruction (vector 4) near $FF0006"));
+    CHECK_EQ(r.main.unmapped.size(), size_t(1));
+    if (!r.main.unmapped.empty()) CHECK(r.main.unmapped[0].find("$400000 read at pc $FF0000") == 0);
+    CHECK(r.sub.stopped);
+    CHECK_EQ(r.sub.state, std::string("jumped into BIOS code at $003000 (no stand-in)"));
+    CHECK(r.frames <= 1u);
+    if (g_failures || std::getenv("SNR_SHOW_RUN")) std::fprintf(stderr, "%s", describeRun(r).c_str());
     fs::remove_all(d);
 }

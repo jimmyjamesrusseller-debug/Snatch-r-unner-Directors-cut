@@ -15,6 +15,7 @@ add_library(snr_core STATIC
   src/file_io.cpp
   src/iso9660.cpp
   src/machine/segacd.cpp
+  src/machine/vdp.cpp
   src/report.cpp
   src/segacd_header.cpp)
 target_include_directories(snr_core PUBLIC include)

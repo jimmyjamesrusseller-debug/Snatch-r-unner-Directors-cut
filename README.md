@@ -21,9 +21,12 @@ Sega CD system area, and checks that the disc is the supported US release (produ
 T-95035).
 
 Phase 2 (in progress): the machine. Both 68000s run on [Moira](https://github.com/dirkwhoffmann/Moira)
-(MIT, v3.0) with the main and sub memory maps. The boot programs are loaded from the disc and run
-until they call the BIOS or touch hardware that isn't emulated yet; the app shows how far each CPU
-got. BIOS replacement, the video chip and sound come next.
+(MIT, v3.0) with the main and sub memory maps, the gate array between them (communication
+registers, Word RAM hand-over, sub interrupts and timer), the VDP's registers, memory, DMA and
+interrupt timing, and a stand-in BIOS written for this project: the BIOS entry points the game
+calls (CD reads with CDC DMA, CD audio commands, backup RAM, V-blank wait, the main CPU's V-int
+setup) are answered by our own code, so no BIOS file is needed. The app runs the game for 30
+seconds of game time and shows what happened. Drawing the picture, sound and input come next.
 
 ## Android
 

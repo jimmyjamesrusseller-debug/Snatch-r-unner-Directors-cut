@@ -26,15 +26,15 @@ std::string lower(std::string s) {
     return s;
 }
 
-// Disc report, then a boot probe: load the boot programs and run both CPUs until they
-// need something not emulated yet.
+// Boot run first (the part that changes from build to build), then the disc report.
+// The run loads the boot programs and runs both CPUs for 30 seconds of game time.
 std::string fullReport(const snr::Disc* disc, std::string err) {
     if (!disc) return "Could not open the disc: " + err + "\n";
     std::string report;
     if (!snr::describeDisc(*disc, report, err)) return report + "\nError: " + err + "\n";
     snr::SegaCd machine;
-    if (!machine.loadBootPrograms(*disc, err)) return report + "\nBoot probe failed: " + err + "\n";
-    return report + "\n" + snr::describeBootProbe(machine.probeBoot(200000));
+    if (!machine.loadBootPrograms(*disc, err)) return "Boot failed: " + err + "\n\n" + report;
+    return snr::describeRun(machine.run(1800)) + "\n" + report;
 }
 
 }  // namespace
