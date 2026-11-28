@@ -70,7 +70,10 @@ void Vdp::writeControl(uint16_t v) {
     }
     if ((v & 0xC000) == 0x8000) {
         int r = (v >> 8) & 0x1F;
-        if (r < 24) reg_[r] = uint8_t(v);
+        if (r < 24) {
+            reg_[r] = uint8_t(v);
+            if (regWritten) regWritten(r, uint8_t(v));
+        }
         return;
     }
     pending_ = true;
@@ -79,6 +82,10 @@ void Vdp::writeControl(uint16_t v) {
 }
 
 void Vdp::writeTarget(uint16_t v) {
+    if (line_ < kActiveLines && displayEnabled()) {
+        int t = (code_ & 0x0F) == 1 ? 0 : (code_ & 0x0F) == 3 ? 1 : (code_ & 0x0F) == 5 ? 2 : -1;
+        if (t >= 0) ++activeWrites[t];
+    }
     switch (code_ & 0x0F) {
         case 0x1: {  // VRAM; an odd address stores the word byte-swapped
             uint16_t w = (addr_ & 1) ? uint16_t(v >> 8 | v << 8) : v;
@@ -269,7 +276,7 @@ void Vdp::renderSprites(int line, int width, uint8_t* out) const {
     int idx = 0;
     for (int n = 0; n < maxSprites; ++n) {
         uint32_t e = sat + uint32_t(idx) * 8;
-        int y = vramWord(e) & 0x3FF;
+        int y = vramWord(e) & 0x1FF;  // 9 bits outside double-resolution interlace
         uint8_t size = vram[(e + 2) & 0xFFFF];
         int link = vram[(e + 3) & 0xFFFF] & 0x7F;
         int w = ((size >> 2) & 3) + 1, h = (size & 3) + 1;

@@ -25,8 +25,10 @@ Phase 2 (in progress): the machine. Both 68000s run on [Moira](https://github.co
 registers, Word RAM hand-over, sub interrupts and timer), the VDP's registers, memory, DMA and
 interrupt timing, and a stand-in BIOS written for this project: the BIOS entry points the game
 calls (CD reads with CDC DMA, CD audio commands, backup RAM, V-blank wait, the main CPU's V-int
-setup) are answered by our own code, so no BIOS file is needed. The app runs the game for 30
-seconds of game time and shows what happened. Drawing the picture, sound and input come next.
+setup) are answered by our own code, so no BIOS file is needed. The app draws the picture,
+plays the sound (the YM2612 through [ymfm](https://github.com/aaronsgiles/ymfm), BSD-3-Clause;
+the RF5C164 PCM chip; CD audio tracks) and takes touch input. Back pauses the game and shows a
+report of what the machine is doing.
 
 ## Android
 

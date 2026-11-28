@@ -1,6 +1,7 @@
 #include "snr/segacd.h"
 
 #include "cpu.h"
+#include "fm.h"
 #include "pcm.h"
 #include "snr/iso9660.h"
 #include "snr/segacd_header.h"
@@ -142,6 +143,12 @@ struct SegaCd::Impl {
     std::vector<uint8_t> z80Ram = std::vector<uint8_t>(0x2000);
     Pcm pcm;
     uint64_t pcmTime = 0;  // sub CPU time the PCM chip has run to
+    std::vector<int16_t> pcmOut;    // PCM samples made this frame (stereo, chip rate)
+    std::vector<int16_t> audioOut;  // the frame's mixed sound (stereo, kAudioRate)
+    uint64_t audioFrac = 0;         // carries the fraction of a sample between frames
+    // CD audio sectors read ahead for playback.
+    std::vector<uint8_t> cddaBuf;
+    uint32_t cddaBufLba = 0, cddaBufCount = 0;
     std::vector<uint8_t> backupRam = std::vector<uint8_t>(0x2000);
     Vdp vdp;
 
@@ -205,7 +212,9 @@ struct SegaCd::Impl {
     uint8_t pad = 0;               // buttons held, SegaCd::kPad* bits
     std::vector<uint32_t> fb = std::vector<uint32_t>(size_t(SegaCd::kScreenWidth) * SegaCd::kScreenHeight, 0xFF000000u);
     int fbWidth = 320;
-    uint64_t ymWrites = 0, psgWrites = 0;
+    uint64_t psgWrites = 0;
+    Fm fm;
+    std::vector<int16_t> fmOut;  // FM samples made this frame (stereo, chip rate)
 
     // Scheduling.
     uint64_t mainTime = 0, subTime = 0;
@@ -241,7 +250,24 @@ struct SegaCd::Impl {
         mainBus.m = this; mainBus.isMain = true;
         subBus.m = this; subBus.isMain = false;
         vdp.dmaRead = [this](uint32_t a) { return mainPeek16(a); };
+        vdp.regWritten = [this](int r, uint8_t v) {
+            if (line < Vdp::kActiveLines && video.changes.size() < 32) {
+                char b[24];
+                std::snprintf(b, sizeof b, "L%d R%d=%02X", line, r, v);
+                video.changes.push_back(b);
+            }
+        };
     }
+
+    // What the video did during one frame, for reports (the picture's text box needs
+    // mid-frame register changes made from H-ints).
+    struct VideoFrame {
+        uint8_t regs[24] = {};             // registers at the start of the frame
+        std::vector<std::string> changes;  // register writes during active lines
+        uint32_t hints = 0;                // H-ints the main CPU took
+        uint32_t activeWrites[3] = {};     // VRAM / CRAM / VSRAM writes during active lines
+    };
+    VideoFrame video, lastVideo;
 
     // ---------------------------------------------------------------- reporting helpers
     void event(const char* fmt, ...) {
@@ -287,6 +313,7 @@ struct SegaCd::Impl {
         subCpu.setIPL(uint8_t(level));
     }
     void mainAck(int level) {
+        if (level == 4) ++video.hints;
         vdp.acknowledge(level);
         updateMainIpl();
     }
@@ -340,13 +367,13 @@ struct SegaCd::Impl {
     uint8_t z80Read8(uint32_t a) {
         uint32_t o = a & 0xFFFF;
         if (o < 0x4000) return z80Ram[o & 0x1FFF];
-        if (o < 0x6000) return 0;  // YM2612 status: never busy
+        if (o < 0x6000) return fm.read(o & 3, mainTime);  // YM2612 status
         return 0xFF;
     }
     void z80Write8(uint32_t a, uint8_t v) {
         uint32_t o = a & 0xFFFF;
         if (o < 0x4000) z80Ram[o & 0x1FFF] = v;
-        else if (o < 0x6000) ++ymWrites;  // FM is written by the main CPU; not played yet
+        else if (o < 0x6000) fm.write(o & 3, v, mainTime);  // the main CPU drives the FM chip
     }
 
     uint16_t hostWord(bool isMain) {
@@ -499,7 +526,7 @@ struct SegaCd::Impl {
     void pcmSync() {
         uint64_t n = (subTime - pcmTime) / Pcm::kCyclesPerSample;
         if (!n) return;
-        pcm.run(n, nullptr);
+        pcm.run(n, &pcmOut);
         pcmTime += n * Pcm::kCyclesPerSample;
     }
     uint8_t pcmRead8(uint32_t a) {
@@ -1053,6 +1080,12 @@ struct SegaCd::Impl {
         pcm.reset();
         pcmTime = 0;
         mainTime = subTime = lineStartMain = 0;
+        fm.reset();
+        fmOut.clear();
+        pcmOut.clear();
+        audioOut.clear();
+        audioFrac = 0;
+        cddaBufCount = 0;
         vintAt = 0;
         vintArmed = mainYield = lastDisplay = false;
         frame = 0;
@@ -1127,6 +1160,9 @@ struct SegaCd::Impl {
 
     void runFrame() {
         uint64_t lineStartSub = subTime;
+        video = VideoFrame{};
+        for (int r = 0; r < 24; ++r) video.regs[r] = vdp.reg(r);
+        for (uint32_t& w : vdp.activeWrites) w = 0;
         for (line = 0; line < Vdp::kLines; ++line) {
             vdp.startLine(line);
             if (line < Vdp::kActiveLines) {
@@ -1156,7 +1192,74 @@ struct SegaCd::Impl {
             event("display turned %s", lastDisplay ? "on" : "off");
         }
         pcmSync();
+        mixAudio(lineStartSub - Vdp::kLines * kSubPerLine, lineStartSub);
+        for (int i = 0; i < 3; ++i) video.activeWrites[i] = vdp.activeWrites[i];
+        lastVideo = video;
         ++frame;
+    }
+
+    // ---------------------------------------------------------------- sound
+    // Reads one CD audio sample (stereo frame) at an absolute disc sample index (LBA * 588 + n).
+    bool cddaSample(uint64_t index, int16_t& l, int16_t& r) {
+        uint32_t lba = uint32_t(index / 588);
+        if (lba < cddaBufLba || lba >= cddaBufLba + cddaBufCount) {
+            cddaBufCount = 0;
+            const Track* t = nullptr;
+            for (const Track& tr : disc->tracks())
+                if (lba >= tr.startLba && lba < tr.startLba + tr.sectorCount) t = &tr;
+            if (!t || t->mode != TrackMode::Audio) return false;
+            uint32_t n = std::min<uint32_t>(16, t->startLba + t->sectorCount - lba);
+            cddaBuf.resize(size_t(n) * 2352);
+            if (!disc->readAudio(t->number, lba - t->startLba, cddaBuf.data(), n)) return false;
+            cddaBufLba = lba;
+            cddaBufCount = n;
+        }
+        const uint8_t* p = &cddaBuf[size_t(lba - cddaBufLba) * 2352 + size_t(index % 588) * 4];
+        l = int16_t(p[0] | p[1] << 8);  // little-endian, left first
+        r = int16_t(p[2] | p[3] << 8);
+        return true;
+    }
+
+    // Mixes the sound of the frame that ran from sub time t0 to t1 into audioOut.
+    void mixAudio(uint64_t t0, uint64_t t1) {
+        uint64_t total = (t1 - t0) * SegaCd::kAudioRate + audioFrac;
+        size_t n = size_t(total / kSubClock);
+        audioFrac = total % kSubClock;
+        audioOut.assign(n * 2, 0);
+        std::vector<int32_t> mix(n * 2, 0);
+
+        // FM and PCM: stretch this frame's chip samples over the output samples.
+        fm.run(lineStartMain, fmOut);
+        for (std::vector<int16_t>* src : {&fmOut, &pcmOut}) {
+            size_t sn = src->size() / 2;
+            for (size_t i = 0; sn && i < n; ++i) {
+                // Linear interpolation between neighbouring chip samples.
+                uint64_t pos = uint64_t(i) * sn * 256 / n;
+                size_t k = size_t(pos >> 8), k1 = std::min(sn - 1, k + 1);
+                int f = int(pos & 255);
+                for (int c = 0; c < 2; ++c)
+                    mix[2 * i + c] += ((*src)[2 * k + c] * (256 - f) + (*src)[2 * k1 + c] * f) >> 8;
+            }
+            src->clear();
+        }
+
+        // CD audio plays at 44.1 kHz from where the drive is.
+        if (cdda.playing && !cdda.paused) {
+            uint64_t start = uint64_t(cdda.pos) * 588 + (t0 > cdda.since ? (t0 - cdda.since) * 588 / kSectorCycles : 0);
+            uint64_t end = uint64_t(cdda.endLba) * 588;
+            for (size_t i = 0; i < n; ++i) {
+                uint64_t idx = start + i;
+                if (idx >= end) {
+                    if (cdda.fn != 0x13) break;  // MSCPLAYR repeats the track
+                    idx = uint64_t(cdda.startLba) * 588 + (idx - end) % ((end - uint64_t(cdda.startLba) * 588) | 1);
+                }
+                int16_t l, r;
+                if (!cddaSample(idx, l, r)) break;
+                mix[2 * i] += l;
+                mix[2 * i + 1] += r;
+            }
+        }
+        for (size_t i = 0; i < n * 2; ++i) audioOut[i] = int16_t(std::clamp(mix[i], -32768, 32767));
     }
 
     void finishCpu(bool isMain) {
@@ -1232,6 +1335,11 @@ int SegaCd::frameWidth() const { return impl_->fbWidth; }
 bool SegaCd::running() const { return impl_->disc && !(impl_->rep.main.stopped && impl_->rep.sub.stopped); }
 void SegaCd::runFrame() {
     if (running()) impl_->runFrame();
+    else impl_->audioOut.clear();
+}
+const int16_t* SegaCd::audio(size_t& frames) const {
+    frames = impl_->audioOut.size() / 2;
+    return impl_->audioOut.data();
 }
 
 RunReport SegaCd::run(uint32_t frames) {
@@ -1268,6 +1376,21 @@ RunReport SegaCd::report() {
                   m.cdc.reading ? "reading" : "idle", m.cdc.lba, m.ga.mode1m ? "1M" : "2M", m.ga.ret ? 1 : 0,
                   m.ga.dmna ? 1 : 0, m.ga.mainFlag, m.ga.subFlag);
     r.drive = b;
+    const auto& v = m.lastVideo;
+    std::string vs = "Video, last frame: H-ints taken " + std::to_string(v.hints) + ", H-int vector " +
+                     hex(0xFF0000u | m.ga.hintVector) + "\n    registers at the top:";
+    for (int i = 0; i < 24; ++i) {
+        std::snprintf(b, sizeof b, "%s%02X", i % 12 == 0 ? "\n     " : " ", v.regs[i]);
+        vs += b;
+    }
+    std::snprintf(b, sizeof b, "\n    writes while drawing: VRAM %u, CRAM %u, VSRAM %u", v.activeWrites[0],
+                  v.activeWrites[1], v.activeWrites[2]);
+    vs += b;
+    if (!v.changes.empty()) {
+        vs += "\n    register changes while drawing:";
+        for (size_t i = 0; i < v.changes.size(); ++i) vs += (i % 4 == 0 ? "\n     " : ", ") + v.changes[i];
+    }
+    r.video = vs;
     return r;
 }
 
@@ -1309,6 +1432,7 @@ std::string describeRun(const RunReport& r) {
     }
     if (!r.pcm.empty()) s += "  " + r.pcm + "\n";
     if (!r.drive.empty()) s += "  " + r.drive + "\n";
+    if (!r.video.empty()) s += "  " + r.video + "\n";
     s += "\nEvents\n";
     for (size_t i = 0; i < r.events.size(); ++i) {
         if (r.eventsDropped && i == kEventsFirst) {

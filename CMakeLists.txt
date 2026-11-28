@@ -19,7 +19,7 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
-  add_executable(snr_tests tests/test_main.cpp tests/test_disc.cpp tests/test_vdp.cpp tests/test_pcm.cpp)
+  add_executable(snr_tests tests/test_main.cpp tests/test_disc.cpp tests/test_vdp.cpp tests/test_pcm.cpp tests/test_fm.cpp)
   target_link_libraries(snr_tests PRIVATE snr_core)
   target_compile_definitions(snr_tests PRIVATE SNR_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
   add_test(NAME snr_tests COMMAND snr_tests)

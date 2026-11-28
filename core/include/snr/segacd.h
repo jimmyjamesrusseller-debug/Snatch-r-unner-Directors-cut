@@ -1,6 +1,6 @@
 // The Sega CD machine: main and sub 68000s, their memory maps, the gate array, the VDP's
 // registers and timing, and a stand-in (HLE) BIOS, so the game's own boot code can run without
-// a BIOS file. Draws the picture and reads a 3-button pad. Not here yet: sound.
+// a BIOS file. Draws the picture, plays the sound (FM, PCM, CD audio) and reads a 3-button pad.
 #pragma once
 
 #include "snr/disc.h"
@@ -42,6 +42,7 @@ struct RunReport {
     std::string cdAudio;                  // what the CD audio is doing at the end
     std::string pcm;                      // PCM chip state at the end
     std::string drive;                    // CD drive and Word RAM state at the end
+    std::string video;                    // VDP state and mid-frame changes in the last frame
 };
 
 class SegaCd {
@@ -66,6 +67,10 @@ public:
     static constexpr int kScreenWidth = 320, kScreenHeight = 224;
     const uint32_t* framebuffer() const;
     int frameWidth() const;
+    // The last frame's sound: interleaved stereo 16-bit samples at kAudioRate (about 736 per
+    // frame). Valid until the next runFrame.
+    static constexpr int kAudioRate = 44100;
+    const int16_t* audio(size_t& frames) const;
     // False once both CPUs have stopped (the reason is in the report).
     bool running() const;
     RunReport report();

@@ -4,3 +4,6 @@
 [submodule "third_party/moira"]
 	path = third_party/moira
 	url = https://github.com/dirkwhoffmann/Moira
+[submodule "third_party/ymfm"]
+	path = third_party/ymfm
+	url = https://github.com/aaronsgiles/ymfm
