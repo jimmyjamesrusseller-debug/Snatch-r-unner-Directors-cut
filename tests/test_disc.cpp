@@ -490,5 +490,22 @@ TEST(machine_reads_the_pad) {
     CHECK(m.running());
     CHECK_EQ(m.frameWidth(), 256);  // registers still zero: H32
     CHECK_EQ(m.framebuffer()[0], 0xFF000000u);
+
+    // Sound: 44.1 kHz stereo, about 736 samples per frame, quiet with nothing playing.
+    size_t frames = 0, total = 0;
+    bool silent = true;
+    const int16_t* pcm = m.audio(frames);
+    total += frames;
+    for (int f = 1; f < 60; ++f) {
+        m.runFrame();
+        pcm = m.audio(frames);
+        CHECK(frames == 735 || frames == 736);
+        // Near silence: the YM2612's DAC has a small offset even with no note playing.
+        for (size_t i = 0; i < frames * 2; ++i) silent = silent && std::abs(int(pcm[i])) < 64;
+        total += frames;
+    }
+    // 60 frames of 262 lines x 796 sub cycles at 12.5 MHz.
+    CHECK_EQ(total, size_t(uint64_t(60) * 262 * 796 * 44100 / 12500000));
+    CHECK(silent);
     fs::remove_all(d);
 }

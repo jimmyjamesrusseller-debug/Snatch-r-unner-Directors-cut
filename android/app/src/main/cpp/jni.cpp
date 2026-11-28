@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "audio_out.h"
 #include "snr/disc.h"
 #include "snr/report.h"
 #include "snr/segacd.h"
@@ -66,6 +67,7 @@ std::unique_ptr<snr::Disc> discFromCue(JNIEnv* env, jstring cueText, jobjectArra
 struct Game {
     std::unique_ptr<snr::Disc> disc;
     snr::SegaCd machine;
+    std::unique_ptr<AudioOut> audio;  // declared last: stops before the machine goes away
 };
 std::string g_lastError;
 
@@ -74,6 +76,7 @@ jlong startGame(std::unique_ptr<snr::Disc> disc, std::string err) {
     auto game = std::make_unique<Game>();
     game->disc = std::move(disc);
     if (!game->machine.loadBootPrograms(*game->disc, err)) { g_lastError = "Could not start: " + err; return 0; }
+    game->audio = std::make_unique<AudioOut>(snr::SegaCd::kAudioRate);
     return reinterpret_cast<jlong>(game.release());
 }
 
@@ -123,6 +126,9 @@ Java_io_github_snatchrunner_NativeCore_runFrame(JNIEnv* env, jclass, jlong handl
     if (!game) return 0;
     game->machine.setPad(static_cast<uint8_t>(pad));
     game->machine.runFrame();
+    size_t frames = 0;
+    const int16_t* sound = game->machine.audio(frames);
+    if (frames) game->audio->push(sound, frames);
     constexpr jsize kPixels = snr::SegaCd::kScreenWidth * snr::SegaCd::kScreenHeight;
     if (env->GetArrayLength(pixels) >= kPixels)
         env->SetIntArrayRegion(pixels, 0, kPixels, reinterpret_cast<const jint*>(game->machine.framebuffer()));
