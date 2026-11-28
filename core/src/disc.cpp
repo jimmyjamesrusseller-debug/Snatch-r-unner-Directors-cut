@@ -1,6 +1,7 @@
 #include "snr/disc.h"
 
 #include "snr/file_io.h"
+#include "chd_image.h"
 
 #include <algorithm>
 #include <cctype>
@@ -124,6 +125,29 @@ bool parseCue(const std::string& text, const PathResolver& resolve, const FileSi
     return true;
 }
 
+Disc::Disc() = default;
+Disc::~Disc() = default;
+
+std::unique_ptr<Disc> Disc::open(const std::string& path, std::string& err) {
+    std::string ext = path.size() >= 4 ? upper(path.substr(path.size() - 4)) : std::string();
+    if (ext == ".CHD") return openChd(path, err);
+    if (ext == ".CUE") return openCue(path, err);
+    err = "unsupported disc image (use .cue or .chd): " + path;
+    return nullptr;
+}
+
+std::unique_ptr<Disc> Disc::openChd(const std::string& path, std::string& err) {
+    auto disc = std::unique_ptr<Disc>(new Disc());
+    disc->chd_ = ChdImage::open(path, disc->tracks_, err);
+    if (!disc->chd_) return nullptr;
+    if (!disc->dataTrack()) { err = "no data track"; return nullptr; }
+    return disc;
+}
+
+bool Disc::readFrame(const Track& t, uint32_t lba, uint8_t* out) const {
+    return chd_->readFrame(t.fileOffset + lba, out);
+}
+
 std::unique_ptr<Disc> Disc::openCue(const std::string& cuePath, std::string& err) {
     std::ifstream f(cuePath, std::ios::binary);
     if (!f) { err = "cannot open " + cuePath; return nullptr; }
@@ -148,6 +172,13 @@ const Track* Disc::dataTrack() const {
 bool Disc::readDataSector(uint32_t lba, uint8_t* out) const {
     const Track* t = dataTrack();
     if (!t || lba >= t->sectorCount) return false;
+    if (chd_) {
+        uint8_t frame[2352];
+        if (!readFrame(*t, lba, frame)) return false;
+        const uint8_t* user = frame + (t->mode == TrackMode::Mode1_2352 ? 16 : 0);  // skip sync + header
+        std::copy(user, user + 2048, out);
+        return true;
+    }
     uint64_t pos = t->fileOffset + uint64_t(lba) * t->sectorSize();
     if (t->mode == TrackMode::Mode1_2352) pos += 16;  // 12 sync + 4 header bytes
     return readAt(t->file, pos, out, 2048);
@@ -170,6 +201,15 @@ bool Disc::readAudio(int trackNumber, uint32_t lba, uint8_t* out, uint32_t secto
     for (auto& t : tracks_) {
         if (t.number != trackNumber || t.mode != TrackMode::Audio) continue;
         if (lba + sectors > t.sectorCount) return false;
+        if (chd_) {
+            // CHD stores CD audio big-endian; return little-endian like a BIN file.
+            for (uint32_t i = 0; i < sectors; ++i) {
+                uint8_t* f = out + size_t(i) * 2352;
+                if (!readFrame(t, lba + i, f)) return false;
+                for (size_t b = 0; b < 2352; b += 2) std::swap(f[b], f[b + 1]);
+            }
+            return true;
+        }
         return readAt(t.file, t.fileOffset + uint64_t(lba) * 2352, out, size_t(sectors) * 2352);
     }
     return false;

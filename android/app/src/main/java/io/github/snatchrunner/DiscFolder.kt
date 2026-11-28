@@ -32,12 +32,19 @@ class DiscFolder(private val resolver: ContentResolver, private val tree: Uri) {
         return out.sortedBy { it.name.lowercase() }
     }
 
+    private fun inspectChd(entries: List<Entry>): String {
+        val chd = entries.firstOrNull { it.name.endsWith(".chd", ignoreCase = true) }
+            ?: return "No .cue or .chd file in this folder. Pick the folder that holds your disc image.\n"
+        val pfd = resolver.openFileDescriptor(chd.uri, "r") ?: return "Could not open ${chd.name}.\n"
+        return pfd.use { "Disc: ${chd.name}\n\n" + NativeCore.inspectChd(it.fd) }
+    }
+
     /** Opens the folder's first .cue sheet and every image file next to it, then inspects the disc.
      *  Native code reads through the open descriptors with pread; they stay open until it returns. */
     fun inspect(): String {
         val entries = list()
         val cue = entries.firstOrNull { it.name.endsWith(".cue", ignoreCase = true) }
-            ?: return "No .cue file in this folder. Pick the folder that holds your disc's .cue and .bin files.\n"
+            ?: return inspectChd(entries)
         val cueText = resolver.openInputStream(cue.uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
             ?: return "Could not read ${cue.name}.\n"
 

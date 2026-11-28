@@ -22,3 +22,6 @@ android/.idea/
 android/app/build/
 android/build/
 *.apk
+
+# Test fixture made from synthetic data only (see tools/make_test_chd.sh).
+!tests/fixtures/synthetic.chd
