@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -26,6 +27,13 @@ public:
     // Opens a .cue sheet. Returns nullptr and fills err on failure.
     static std::unique_ptr<Disc> openCue(const std::string& cuePath, std::string& err);
 
+    // Builds a disc from cue sheet text. resolve maps each FILE name in the sheet to a
+    // readable path (on Android, a /proc/self/fd/N path from the Storage Access Framework);
+    // an empty result means the file is missing.
+    static std::unique_ptr<Disc> fromCueText(const std::string& cueText,
+                                             const std::function<std::string(const std::string&)>& resolve,
+                                             std::string& err);
+
     const std::vector<Track>& tracks() const { return tracks_; }
 
     // Reads one 2048-byte user-data sector from the first data track.
@@ -44,10 +52,15 @@ private:
     std::vector<Track> tracks_;
 };
 
-// Parses cue sheet text. baseDir is prepended to relative FILE names.
-// fileSizes is called to learn each backing file's length (for track lengths).
-bool parseCue(const std::string& text, const std::string& baseDir,
-              uint64_t (*fileSize)(const std::string&),
+using PathResolver = std::function<std::string(const std::string& fileName)>;
+using FileSizer = std::function<uint64_t(const std::string& path)>;
+
+// Parses cue sheet text. resolve turns each FILE name into a path; fileSize gives each
+// backing file's length (needed for the last track in each file).
+bool parseCue(const std::string& text, const PathResolver& resolve, const FileSizer& fileSize,
               std::vector<Track>& out, std::string& err);
+
+// Resolver for cue sheets on a normal file system: relative names are joined to baseDir.
+PathResolver dirResolver(const std::string& baseDir);
 
 }  // namespace snr

@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Snatch/r/unner</string>
+    <string name="pick_folder">Choose disc folder</string>
+    <string name="rescan">Read disc again</string>
+    <string name="reading">Reading disc…</string>
+    <string name="intro">Choose the folder that holds your own disc image (.cue and .bin files). Nothing is copied or uploaded: the app reads the files in place.\n\nThis build only checks the disc. The game engine comes in later builds.</string>
+</resources>

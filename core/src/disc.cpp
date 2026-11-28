@@ -49,8 +49,14 @@ std::string readFileName(std::istringstream& line) {
 
 }  // namespace
 
-bool parseCue(const std::string& text, const std::string& baseDir,
-              uint64_t (*fileSize)(const std::string&),
+PathResolver dirResolver(const std::string& baseDir) {
+    return [baseDir](const std::string& name) {
+        bool absolute = !name.empty() && (name[0] == '/' || (name.size() > 1 && name[1] == ':'));
+        return absolute ? name : baseDir + name;
+    };
+}
+
+bool parseCue(const std::string& text, const PathResolver& resolve, const FileSizer& fileSize,
               std::vector<Track>& out, std::string& err) {
     struct Pending { Track t; uint32_t index1 = UINT32_MAX; int fileIdx = -1; };
     std::vector<std::string> files;
@@ -68,8 +74,9 @@ bool parseCue(const std::string& text, const std::string& baseDir,
         if (cmd == "FILE") {
             std::string name = readFileName(line);
             if (name.empty()) { err = "line " + std::to_string(lineNo) + ": bad FILE"; return false; }
-            bool absolute = name[0] == '/' || (name.size() > 1 && name[1] == ':');
-            files.push_back(absolute ? name : baseDir + name);
+            std::string path = resolve(name);
+            if (path.empty()) { err = "missing file: " + name; return false; }
+            files.push_back(path);
         } else if (cmd == "TRACK") {
             if (files.empty()) { err = "TRACK before FILE"; return false; }
             Pending p;
@@ -125,8 +132,13 @@ std::unique_ptr<Disc> Disc::openCue(const std::string& cuePath, std::string& err
     if (!f) { err = "cannot open " + cuePath; return nullptr; }
     std::stringstream ss;
     ss << f.rdbuf();
+    return fromCueText(ss.str(), dirResolver(dirOf(cuePath)), err);
+}
+
+std::unique_ptr<Disc> Disc::fromCueText(const std::string& cueText, const PathResolver& resolve,
+                                        std::string& err) {
     auto disc = std::unique_ptr<Disc>(new Disc());
-    if (!parseCue(ss.str(), dirOf(cuePath), realFileSize, disc->tracks_, err)) return nullptr;
+    if (!parseCue(cueText, resolve, realFileSize, disc->tracks_, err)) return nullptr;
     if (!disc->dataTrack()) { err = "no data track"; return nullptr; }
     return disc;
 }
