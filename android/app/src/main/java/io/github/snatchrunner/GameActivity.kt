@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.view.WindowManager
 import android.widget.ScrollView
 import android.widget.TextView
+import java.io.File
 import kotlin.concurrent.thread
 
 /** Runs the game at 60 frames per second and shows it with touch controls. */
@@ -25,6 +26,7 @@ class GameActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         view = GameView(this)
+        view.gunEnabled = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_GUN, true)
         setContentView(view)
         val tree = intent.getStringExtra(EXTRA_TREE)?.let(Uri::parse) ?: return finish()
         running = true
@@ -39,15 +41,23 @@ class GameActivity : Activity() {
             return
         }
         session = s
+        loadSaves(s.handle)
         val pixels = IntArray(GameView.SCREEN_W * GameView.SCREEN_H)
         var next = System.nanoTime()
+        var frame = 0L
         while (running) {
             if (paused || menuOpen) {
+                storeSaves(s.handle)
                 Thread.sleep(50)
                 next = System.nanoTime()
                 continue
             }
-            val width = synchronized(core) { NativeCore.runFrame(s.handle, view.pad, pixels) }
+            val gun = view.gunFrame()
+            val width = synchronized(core) {
+                NativeCore.setGun(s.handle, gun.connected, gun.x, gun.y, gun.onScreen, gun.trigger)
+                NativeCore.runFrame(s.handle, view.pad, pixels)
+            }
+            if (++frame % 30 == 0L) storeSaves(s.handle)
             view.present(pixels, width)
             if (width == 0) {
                 val report = synchronized(core) { NativeCore.gameReport(s.handle) }
@@ -58,6 +68,39 @@ class GameActivity : Activity() {
             val wait = next - System.nanoTime()
             if (wait > 0) Thread.sleep(wait / 1_000_000, (wait % 1_000_000).toInt())
             else if (wait < -4 * FRAME_NS) next = System.nanoTime()  // fell behind: don't race to catch up
+        }
+        storeSaves(s.handle)
+    }
+
+    // Saved games: the console's internal backup RAM, one file for all games, in app storage.
+    private val saveFile get() = File(filesDir, "backup-ram.snrbram")
+
+    private fun loadSaves(handle: Long) {
+        val f = saveFile
+        if (!f.exists()) return
+        val ok = try {
+            synchronized(core) { NativeCore.loadBackupRam(handle, f.readBytes()) }
+        } catch (e: Exception) {
+            false
+        }
+        if (!ok) {
+            // Keep the unreadable file rather than overwrite it with an empty backup RAM.
+            f.renameTo(File(filesDir, "backup-ram.unreadable-${System.currentTimeMillis()}"))
+            runOnUiThread { android.widget.Toast.makeText(this, R.string.saves_unreadable, android.widget.Toast.LENGTH_LONG).show() }
+        }
+    }
+
+    private fun storeSaves(handle: Long) {
+        val data = synchronized(core) { NativeCore.takeBackupRam(handle) } ?: return
+        try {
+            val tmp = File(filesDir, "backup-ram.tmp")
+            tmp.outputStream().use { out ->
+                out.write(data)
+                out.fd.sync()
+            }
+            if (!tmp.renameTo(saveFile)) throw java.io.IOException("rename failed")
+        } catch (e: Exception) {
+            runOnUiThread { android.widget.Toast.makeText(this, getString(R.string.saves_failed, e.message), android.widget.Toast.LENGTH_LONG).show() }
         }
     }
 
@@ -73,6 +116,11 @@ class GameActivity : Activity() {
             .setView(reportView(report))
             .setPositiveButton(R.string.resume) { _, _ -> menuOpen = false }
             .setNegativeButton(R.string.quit) { _, _ -> finish() }
+            .setNeutralButton(if (view.gunEnabled) R.string.gun_off else R.string.gun_on) { _, _ ->
+                view.gunEnabled = !view.gunEnabled
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_GUN, view.gunEnabled).apply()
+                menuOpen = false
+            }
             .setOnCancelListener { menuOpen = false }
             .show()
     }
@@ -119,6 +167,8 @@ class GameActivity : Activity() {
 
     companion object {
         const val EXTRA_TREE = "tree"
+        private const val PREFS = "settings"
+        private const val PREF_GUN = "lightGun"
         private const val FRAME_NS = 16_683_333L  // 59.94 frames per second (NTSC)
     }
 }
