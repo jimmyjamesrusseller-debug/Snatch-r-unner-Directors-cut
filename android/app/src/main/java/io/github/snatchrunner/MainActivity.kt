@@ -27,6 +27,15 @@ class MainActivity : Activity() {
             text = getString(R.string.pick_folder)
             setOnClickListener { pickFolder() }
         }
+        val play = Button(this).apply {
+            text = getString(R.string.play)
+            setOnClickListener {
+                savedTree()?.let { tree ->
+                    startActivity(Intent(this@MainActivity, GameActivity::class.java)
+                        .putExtra(GameActivity.EXTRA_TREE, tree.toString()))
+                }
+            }
+        }
         val rescan = Button(this).apply {
             text = getString(R.string.rescan)
             setOnClickListener { savedTree()?.let { scan(it) } }
@@ -41,6 +50,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
             fitsSystemWindows = true
+            addView(play, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(pick, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(rescan, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(
@@ -52,6 +62,7 @@ class MainActivity : Activity() {
         }
         setContentView(root)
         rescan.isEnabled = savedTree() != null
+        play.isEnabled = savedTree() != null
     }
 
     private fun pickFolder() {

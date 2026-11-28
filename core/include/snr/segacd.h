@@ -1,6 +1,6 @@
 // The Sega CD machine: main and sub 68000s, their memory maps, the gate array, the VDP's
 // registers and timing, and a stand-in (HLE) BIOS, so the game's own boot code can run without
-// a BIOS file. Not here yet: drawing the picture, sound, and controller input.
+// a BIOS file. Draws the picture and reads a 3-button pad. Not here yet: sound.
 #pragma once
 
 #include "snr/disc.h"
@@ -52,6 +52,20 @@ public:
 
     // Runs the machine for up to this many video frames (60 per second).
     RunReport run(uint32_t frames);
+
+    // Live play: one video frame per call. Pad bits (1 = held): see the kPad constants.
+    static constexpr uint8_t kPadUp = 0x01, kPadDown = 0x02, kPadLeft = 0x04, kPadRight = 0x08,
+                             kPadB = 0x10, kPadC = 0x20, kPadA = 0x40, kPadStart = 0x80;
+    void setPad(uint8_t buttons);
+    void runFrame();
+    // The last frame: kScreenWidth x kScreenHeight pixels, 0xAARRGGBB. frameWidth() is 320 or 256
+    // (H40 / H32 mode); pixels to the right of it are black.
+    static constexpr int kScreenWidth = 320, kScreenHeight = 224;
+    const uint32_t* framebuffer() const;
+    int frameWidth() const;
+    // False once both CPUs have stopped (the reason is in the report).
+    bool running() const;
+    RunReport report();
 
     // Direct memory access for tests and tools (no side effects).
     uint8_t mainRead8(uint32_t addr);

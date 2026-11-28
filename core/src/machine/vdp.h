@@ -1,5 +1,5 @@
-// Mega Drive VDP: registers, VRAM/CRAM/VSRAM, the two ports, DMA, status and interrupts.
-// Drawing the picture is a separate step (not here yet).
+// Mega Drive VDP: registers, VRAM/CRAM/VSRAM, the two ports, DMA, status, interrupts, and
+// drawing one scanline at a time (planes A and B, window, sprites, shadow/highlight).
 #pragma once
 
 #include <cstdint>
@@ -31,6 +31,12 @@ public:
     void acknowledge(int level);
 
     bool displayEnabled() const { return reg_[1] & 0x40; }
+
+    // Draws one active line into out (kMaxWidth pixels, 0xAARRGGBB) with the current registers.
+    // Call it at the start of the line, so changes made in the previous line's H-int apply.
+    static constexpr int kMaxWidth = 320;
+    void renderLine(int line, uint32_t* out);
+    int lineWidth() const { return (reg_[12] & 0x01) ? 320 : 256; }
     uint8_t reg(int i) const { return reg_[i & 31]; }
     uint64_t portWrites() const { return portWrites_; }
     uint64_t dmaCount() const { return dmaCount_; }
@@ -44,6 +50,10 @@ public:
 
 private:
     void writeTarget(uint16_t v);
+    uint16_t vramWord(uint32_t a) const { a &= 0xFFFE; return uint16_t(vram[a] << 8 | vram[a + 1]); }
+    void renderPlane(bool planeA, int line, int width, uint8_t* out) const;
+    void renderSprites(int line, int width, uint8_t* out) const;
+    bool inWindow(int x, int line) const;
     void runDma();
 
     uint8_t reg_[32] = {};

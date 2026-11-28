@@ -76,3 +76,52 @@ TEST(vdp_ports_dma_and_status) {
     v.acknowledge(6);
     CHECK_EQ(v.irqLevel(), 0);
 }
+
+TEST(vdp_draws_planes_sprites_and_window) {
+    Vdp v;
+    v.reset();
+    // H40, plane A at $C000, B at $E000, sprites at $F000, H-scroll at $FC00, 64x32 planes.
+    for (uint16_t r : {0x8C81, 0x8230, 0x8407, 0x8578, 0x8D3F, 0x9001, 0x8700, 0x8F02, 0x8144}) v.writeControl(r);
+    // Tile 1: all colour 1. Tile 2: left half colour 2, right half transparent.
+    for (int i = 0; i < 32; ++i) v.vram[32 + i] = 0x11;
+    for (int row = 0; row < 8; ++row) { v.vram[64 + row * 4] = 0x22; v.vram[65 + row * 4] = 0x22; }
+    v.cram[1] = 0x000E;                    // palette 0 colour 1: red
+    v.cram[2] = 0x00E0;                    // palette 0 colour 2: green
+    v.cram[0x10 + 1] = 0x0E00;             // palette 1 colour 1: blue
+    // Plane B cell (0,0) = tile 1 palette 0; plane A cell (1,0) = tile 2 palette 0, high priority.
+    v.vram[0xE000] = 0x00; v.vram[0xE001] = 0x01;
+    v.vram[0xC002] = 0x80; v.vram[0xC003] = 0x02;
+    // Sprite 0: 1x1 cell at screen (4, 0), tile 1 palette 1, low priority, no link.
+    uint8_t spr[8] = {0x00, 0x80, 0x00, 0x00, 0x20, 0x01, 0x00, 0x84};
+    for (int i = 0; i < 8; ++i) v.vram[0xF000 + i] = spr[i];
+
+    uint32_t line[Vdp::kMaxWidth];
+    v.renderLine(0, line);
+    CHECK_EQ(v.lineWidth(), 320);
+    CHECK_EQ(line[0], 0xFFFF0000u);        // plane B, red (level 7 of 7 = 255)
+    CHECK_EQ(line[4], 0xFF0000FFu);        // low-priority sprite over plane B: blue
+    CHECK_EQ(line[8], 0xFF00FF00u);        // high-priority plane A over the sprite: green
+    CHECK_EQ(line[11], 0xFF00FF00u);
+    CHECK_EQ(line[12], 0xFF000000u);       // plane A transparent, sprite ended at 11, plane B empty
+    CHECK_EQ(line[20], 0xFF000000u);       // nothing: background colour 0 (black)
+
+    // Horizontal scroll of plane B by 8 pixels moves the red cell right.
+    v.vram[0xFC02] = 0x00; v.vram[0xFC03] = 0x08;
+    v.renderLine(0, line);
+    CHECK_EQ(line[0], 0xFF000000u);
+    CHECK_EQ(line[4], 0xFF0000FFu);        // the sprite at 4-11 is not scrolled
+    CHECK_EQ(line[13], 0xFFFF0000u);       // plane B's red cell is now at 8-15
+    CHECK_EQ(line[15], 0xFFFF0000u);
+
+    // Window over the top 8 lines replaces plane A (window table at $B000: cell 0 = tile 1, palette 1).
+    v.writeControl(0x832C);
+    v.writeControl(0x9201);
+    v.vram[0xB000] = 0x20; v.vram[0xB001] = 0x01;
+    v.renderLine(0, line);
+    CHECK_EQ(line[0], 0xFF0000FFu);        // window tile 1 in palette 1: blue
+
+    // Display off: background colour everywhere.
+    v.writeControl(0x8104);
+    v.renderLine(0, line);
+    CHECK_EQ(line[100], 0xFF000000u);
+}

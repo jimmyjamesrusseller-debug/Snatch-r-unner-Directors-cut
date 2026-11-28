@@ -199,6 +199,9 @@ struct SegaCd::Impl {
 
     bool z80BusReq = false;
     uint8_t ioData[3] = {}, ioCtrl[3] = {};
+    uint8_t pad = 0;               // buttons held, SegaCd::kPad* bits
+    std::vector<uint32_t> fb = std::vector<uint32_t>(size_t(SegaCd::kScreenWidth) * SegaCd::kScreenHeight, 0xFF000000u);
+    int fbWidth = 320;
     uint8_t pcmBank = 0, pcmChannel = 0;
     uint8_t pcmRegs[8][8] = {};
     uint64_t ymWrites = 0, psgWrites = 0;
@@ -311,8 +314,12 @@ struct SegaCd::Impl {
             int p = r - 1;
             uint8_t in = 0x7F;  // nothing pressed / nothing connected
             if (p == 0) {
+                // 3-button pad, active low. TH high: C B R L D U. TH low: Start A 0 0 D U.
                 bool th = (ioCtrl[0] & 0x40) ? (ioData[0] & 0x40) : true;
-                in = th ? 0x7F : 0x33;  // 3-button pad, no buttons held
+                uint8_t held;
+                if (th) held = uint8_t((pad & 0x0F) | ((pad & SegaCd::kPadB) ? 0x10 : 0) | ((pad & SegaCd::kPadC) ? 0x20 : 0));
+                else held = uint8_t((pad & 0x03) | ((pad & SegaCd::kPadA) ? 0x10 : 0) | ((pad & SegaCd::kPadStart) ? 0x20 : 0));
+                in = th ? uint8_t(0x7F & ~held) : uint8_t(0x33 & ~held);
             }
             return uint8_t((ioData[p] & ioCtrl[p] & 0x7F) | (in & ~ioCtrl[p] & 0x7F) | (ioData[p] & 0x80));
         }
@@ -1116,6 +1123,10 @@ struct SegaCd::Impl {
         uint64_t lineStartSub = subTime;
         for (line = 0; line < Vdp::kLines; ++line) {
             vdp.startLine(line);
+            if (line < Vdp::kActiveLines) {
+                vdp.renderLine(line, &fb[size_t(line) * SegaCd::kScreenWidth]);
+                if (line == 0) fbWidth = vdp.lineWidth();
+            }
             if (line == Vdp::kActiveLines) {
                 prgRam[kVsyncFlag] = 0xFF;  // releases _WAITVSYNC
                 vintAt = lineStartMain + kVintDelay;
@@ -1208,10 +1219,22 @@ bool SegaCd::loadBootPrograms(const Disc& disc, std::string& err) {
     return true;
 }
 
+void SegaCd::setPad(uint8_t buttons) { impl_->pad = buttons; }
+const uint32_t* SegaCd::framebuffer() const { return impl_->fb.data(); }
+int SegaCd::frameWidth() const { return impl_->fbWidth; }
+bool SegaCd::running() const { return impl_->disc && !(impl_->rep.main.stopped && impl_->rep.sub.stopped); }
+void SegaCd::runFrame() {
+    if (running()) impl_->runFrame();
+}
+
 RunReport SegaCd::run(uint32_t frames) {
+    for (uint32_t f = 0; f < frames && running(); ++f) impl_->runFrame();
+    return report();
+}
+
+RunReport SegaCd::report() {
     Impl& m = *impl_;
     if (!m.disc) return m.rep;
-    for (uint32_t f = 0; f < frames && !(m.rep.main.stopped && m.rep.sub.stopped); ++f) m.runFrame();
     m.cddaUpdate();
     RunReport r = m.rep;
     r.frames = m.frame;
