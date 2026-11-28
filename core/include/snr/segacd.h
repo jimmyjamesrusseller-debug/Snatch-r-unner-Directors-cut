@@ -35,10 +35,13 @@ struct RunReport {
     uint32_t cdReads = 0;
     uint32_t sectorsRead = 0;
     std::vector<std::string> events;      // notable things in order, with the frame number
+    uint32_t eventsDropped = 0;           // events left out between the first ones and the latest
     uint64_t vdpWrites = 0;
     uint64_t vdpDmas = 0;
     bool displayOn = false;
     std::string cdAudio;                  // what the CD audio is doing at the end
+    std::string pcm;                      // PCM chip state at the end
+    std::string drive;                    // CD drive and Word RAM state at the end
 };
 
 class SegaCd {
