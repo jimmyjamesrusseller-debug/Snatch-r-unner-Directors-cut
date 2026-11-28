@@ -1374,13 +1374,14 @@ bool SegaCd::loadBootPrograms(const Disc& disc, std::string& err) {
 }
 
 void SegaCd::setPad(uint8_t buttons) { impl_->pad = buttons; }
-void SegaCd::setGun(bool connected, int x, int y, bool onScreen, bool trigger) {
+void SegaCd::setGun(bool connected, int x, int y, bool onScreen, bool trigger, bool start) {
     Justifier& g = impl_->gun;
     g.connected = connected;
     g.x = std::clamp(x, 0, kScreenWidth - 1);
     g.y = std::clamp(y, 0, kScreenHeight - 1);
     g.onScreen = connected && onScreen;
     g.trigger = connected && trigger;
+    g.start = connected && start;
 }
 
 // Backup RAM file: "SNRBRAM1", file count (u16), then per file: name (11 bytes), flag (u8),

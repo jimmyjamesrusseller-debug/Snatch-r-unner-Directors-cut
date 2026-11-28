@@ -68,6 +68,9 @@ class GameView(context: Context) : View(context) {
 
     private val dpad = Control("", 0)
     private val buttons = listOf(Control("A", Pad.A), Control("B", Pad.B), Control("C", Pad.C), Control("START", Pad.START))
+    // The light gun's own Start button (shown while the gun is on).
+    private val gunStart = Control("GUN START", GUN_START)
+    private fun controls() = if (gunEnabled) buttons + gunStart else buttons
 
     /** Called from the emulation thread with a finished frame. */
     fun present(pixels: IntArray, width: Int) {
@@ -116,6 +119,7 @@ class GameView(context: Context) : View(context) {
             c.cx = fw * 0.90f; c.cy = top + area * 0.35f
             listOf(a, b, c).forEach { it.r = br }
             start.cx = fw * 0.5f; start.cy = top + area * 0.85f; start.r = br * 0.8f
+            gunStart.cx = fw * 0.8f; gunStart.cy = start.cy; gunStart.r = br * 0.8f
         } else {
             // Landscape: picture fills the height, controls on both sides over the edges.
             val gw = fh * 4f / 3f
@@ -128,6 +132,7 @@ class GameView(context: Context) : View(context) {
             c.cx = fw - br * 1.2f; c.cy = fh - br * 3.6f
             listOf(a, b, c).forEach { it.r = br }
             start.cx = fw / 2f; start.cy = fh - br; start.r = br * 0.7f
+            gunStart.cx = fw / 2f + br * 2.4f; gunStart.cy = start.cy; gunStart.r = br * 0.7f
         }
     }
 
@@ -157,10 +162,10 @@ class GameView(context: Context) : View(context) {
         canvas.drawText("▼", dpad.cx, dpad.cy + dpad.r * 0.75f, text)
         canvas.drawText("◀", dpad.cx - dpad.r * 0.65f, dpad.cy + dpad.r * 0.1f, text)
         canvas.drawText("▶", dpad.cx + dpad.r * 0.65f, dpad.cy + dpad.r * 0.1f, text)
-        for (b in buttons) {
+        for (b in controls()) {
             fill.color = if (held and b.bits != 0) 0x88FFFFFF.toInt() else 0x33FFFFFF
             canvas.drawCircle(b.cx, b.cy, b.r, fill)
-            text.textSize = if (b.label.length > 1) b.r * 0.45f else b.r * 0.8f
+            text.textSize = if (b.label.length > 5) b.r * 0.3f else if (b.label.length > 1) b.r * 0.45f else b.r * 0.8f
             canvas.drawText(b.label, b.cx, b.cy + text.textSize * 0.35f, text)
         }
     }
@@ -245,7 +250,7 @@ class GameView(context: Context) : View(context) {
                 else -> Pad.UP or Pad.RIGHT
             }
         }
-        for (b in buttons) if (hypot(x - b.cx, y - b.cy) <= b.r * 1.2f) return b.bits
+        for (b in controls()) if (hypot(x - b.cx, y - b.cy) <= b.r * 1.2f) return b.bits
         return 0
     }
 
@@ -253,5 +258,7 @@ class GameView(context: Context) : View(context) {
         const val SCREEN_W = 320
         const val SCREEN_H = 224
         private const val SHOT_FRAMES = 4
+        /** In [pad]: the light gun's Start button (not a pad button). */
+        const val GUN_START = 0x100
     }
 }

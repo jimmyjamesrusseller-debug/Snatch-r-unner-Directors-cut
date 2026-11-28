@@ -139,9 +139,9 @@ Java_io_github_snatchrunner_NativeCore_runFrame(JNIEnv* env, jclass, jlong handl
 // Light gun in port 2: aimed picture pixel, on/off the screen, trigger.
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_snatchrunner_NativeCore_setGun(JNIEnv*, jclass, jlong handle, jboolean connected, jint x, jint y,
-                                              jboolean onScreen, jboolean trigger) {
+                                              jboolean onScreen, jboolean trigger, jboolean start) {
     auto* game = reinterpret_cast<Game*>(handle);
-    if (game) game->machine.setGun(connected, x, y, onScreen, trigger);
+    if (game) game->machine.setGun(connected, x, y, onScreen, trigger, start);
 }
 
 // True while the game is using the light gun (shooting scenes).

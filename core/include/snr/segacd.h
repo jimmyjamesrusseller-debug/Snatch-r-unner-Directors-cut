@@ -64,7 +64,8 @@ public:
     void setPad(uint8_t buttons);
     // Konami Justifier light gun in port 2 (empty while not connected). x, y: the aimed picture
     // pixel (x within frameWidth()). onScreen false = aimed off the screen (a shot there reloads).
-    void setGun(bool connected, int x, int y, bool onScreen, bool trigger);
+    // start: the gun's own Start button.
+    void setGun(bool connected, int x, int y, bool onScreen, bool trigger, bool start = false);
     // True while the game is using the gun (port 2 /HL and the external interrupt both on),
     // i.e. in shooting scenes; elsewhere the app turns taps into button presses.
     bool gunInUse() const;

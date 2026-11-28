@@ -33,7 +33,8 @@ object NativeCore {
     /** Light gun (Konami Justifier) in port 2. x, y: aimed picture pixel (x within the width
      *  [runFrame] returns). onScreen false = aimed off the screen, so a shot reloads. */
     @JvmStatic
-    external fun setGun(handle: Long, connected: Boolean, x: Int, y: Int, onScreen: Boolean, trigger: Boolean)
+    external fun setGun(handle: Long, connected: Boolean, x: Int, y: Int, onScreen: Boolean, trigger: Boolean,
+                        start: Boolean)
 
     /** True while the game is using the light gun (shooting scenes). */
     @JvmStatic

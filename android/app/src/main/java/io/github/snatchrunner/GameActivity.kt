@@ -54,8 +54,10 @@ class GameActivity : Activity() {
             }
             val gun = view.gunFrame()
             val width = synchronized(core) {
-                NativeCore.setGun(s.handle, gun.connected, gun.x, gun.y, gun.onScreen, gun.trigger)
-                val w = NativeCore.runFrame(s.handle, view.pad or gun.tapPad, pixels)
+                val pad = view.pad
+                NativeCore.setGun(s.handle, gun.connected, gun.x, gun.y, gun.onScreen, gun.trigger,
+                                  pad and GameView.GUN_START != 0)
+                val w = NativeCore.runFrame(s.handle, (pad and 0xFF) or gun.tapPad, pixels)
                 view.gunInUse = NativeCore.gunInUse(s.handle)
                 w
             }

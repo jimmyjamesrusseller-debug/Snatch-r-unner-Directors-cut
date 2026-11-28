@@ -563,6 +563,11 @@ TEST(machine_reads_the_light_gun) {
     m.runFrame();
     CHECK_EQ(mainWord(m, 0xFF1004), uint16_t(3));
     CHECK_EQ(m.mainRead8(0xFF1000), uint8_t(0x12));
+
+    // The gun's Start button: D1 low.
+    m.setGun(true, 0, 0, false, false, true);
+    m.runFrame();
+    CHECK_EQ(m.mainRead8(0xFF1000), uint8_t(0x11));
     CHECK(m.running());
     fs::remove_all(d);
 }
