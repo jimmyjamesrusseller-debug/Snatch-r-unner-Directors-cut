@@ -9,6 +9,7 @@
 
 #include "snr/disc.h"
 #include "snr/report.h"
+#include "snr/segacd.h"
 
 namespace {
 
@@ -23,6 +24,17 @@ std::string jstr(JNIEnv* env, jstring s) {
 std::string lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
     return s;
+}
+
+// Disc report, then a boot probe: load the boot programs and run both CPUs until they
+// need something not emulated yet.
+std::string fullReport(const snr::Disc* disc, std::string err) {
+    if (!disc) return "Could not open the disc: " + err + "\n";
+    std::string report;
+    if (!snr::describeDisc(*disc, report, err)) return report + "\nError: " + err + "\n";
+    snr::SegaCd machine;
+    if (!machine.loadBootPrograms(*disc, err)) return report + "\nBoot probe failed: " + err + "\n";
+    return report + "\n" + snr::describeBootProbe(machine.probeBoot(200000));
 }
 
 }  // namespace
@@ -48,19 +60,15 @@ Java_io_github_snatchrunner_NativeCore_inspectDisc(JNIEnv* env, jclass, jstring 
         return std::string();
     };
 
-    std::string err, report;
+    std::string err;
     auto disc = snr::Disc::fromCueText(jstr(env, cueText), resolve, err);
-    if (!disc) report = "Could not open the disc: " + err + "\n";
-    else if (!snr::describeDisc(*disc, report, err)) report += "\nError: " + err + "\n";
-    return env->NewStringUTF(report.c_str());
+    return env->NewStringUTF(fullReport(disc.get(), err).c_str());
 }
 
 // fd is an open read-only descriptor for a .chd image.
 extern "C" JNIEXPORT jstring JNICALL
 Java_io_github_snatchrunner_NativeCore_inspectChd(JNIEnv* env, jclass, jint fd) {
-    std::string err, report;
+    std::string err;
     auto disc = snr::Disc::openChd("fd:" + std::to_string(fd), err);
-    if (!disc) report = "Could not open the disc: " + err + "\n";
-    else if (!snr::describeDisc(*disc, report, err)) report += "\nError: " + err + "\n";
-    return env->NewStringUTF(report.c_str());
+    return env->NewStringUTF(fullReport(disc.get(), err).c_str());
 }

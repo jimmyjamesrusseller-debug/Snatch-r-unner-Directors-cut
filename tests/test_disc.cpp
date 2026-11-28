@@ -344,3 +344,82 @@ TEST(chd_through_open_descriptor) {
     ::close(fd);
 }
 #endif
+
+// ---- Machine: boot programs from a synthetic disc (hand-assembled test code, no game data) ----
+#include "snr/segacd.h"
+
+namespace {
+
+void putWords(Sector& s, size_t at, std::initializer_list<uint16_t> words) {
+    for (uint16_t w : words) { s[at++] = uint8_t(w >> 8); s[at++] = uint8_t(w); }
+}
+
+std::unique_ptr<Disc> machineDisc(const fs::path& d, std::vector<Sector> user) {
+    { std::ofstream f(d / "m.iso", std::ios::binary); for (auto& s : user) f.write(reinterpret_cast<char*>(s.data()), 2048); }
+    std::ofstream(d / "m.cue") << "FILE m.iso BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\n";
+    std::string err;
+    return Disc::openCue((d / "m.cue").string(), err);
+}
+
+}  // namespace
+
+TEST(machine_boot_probe) {
+    fs::path d = tempDir("machine");
+    auto user = buildDataTrack();  // header: IP 0x200 + 0x600 bytes, SP 0x800 + 0x1000 bytes
+    // IP at disc 0x200 -> $FF0000: moveq #5,d0; move.l d0,($FF1000).l; jmp ($000364).l
+    putWords(user[0], 0x200, {0x7005, 0x23C0, 0x00FF, 0x1000, 0x4EF9, 0x0000, 0x0364});
+    // SP at disc 0x800 -> $6000. Entry table at $6020: init = $6020 + $10 = $6030.
+    putWords(user[1], 0x20, {0x0010, 0x0020, 0x0030, 0x0040});
+    // $6030: move.w #$1234,($FF8020).l (gate array); jmp ($005F10).l (sub BIOS)
+    putWords(user[1], 0x30, {0x33FC, 0x1234, 0x00FF, 0x8020, 0x4EF9, 0x0000, 0x5F10});
+    auto disc = machineDisc(d, user);
+    CHECK(disc != nullptr);
+    if (!disc) return;
+
+    SegaCd m;
+    std::string err;
+    CHECK(m.loadBootPrograms(*disc, err));
+    BootProbe p = m.probeBoot(1000);
+    CHECK_EQ(p.ipLoadSize, 0x600u);
+    CHECK_EQ(p.spLoadSize, 0x1000u);
+    CHECK_EQ(p.spEntries[0], 0x6030u);
+    CHECK_EQ(p.spEntries[3], 0x6060u);
+
+    CHECK_EQ(p.main.instructions, uint64_t(3));
+    CHECK_EQ(p.main.pc, 0x364u);
+    CHECK_EQ(p.main.stopReason, std::string("BIOS call at $000364"));
+    CHECK_EQ(m.mainRead8(0xFF1003), uint8_t(5));  // move.l stored d0 big-endian
+
+    CHECK_EQ(p.sub.startPc, 0x6030u);
+    CHECK_EQ(p.sub.instructions, uint64_t(2));
+    CHECK_EQ(p.sub.stopReason, std::string("BIOS call at $005F10"));
+    CHECK_EQ(m.mainRead8(0xA12020), uint8_t(0x12));  // gate array is shared by both CPUs
+    CHECK_EQ(m.mainRead8(0xA12021), uint8_t(0x34));
+
+    std::string report = describeBootProbe(p);
+    CHECK(report.find("main CPU: start $FF0000, 3 instructions") != std::string::npos);
+    fs::remove_all(d);
+}
+
+TEST(machine_stops_on_unemulated_hardware) {
+    fs::path d = tempDir("machine2");
+    auto user = buildDataTrack();
+    // IP: move.w #$8104,($C00004).l  (a VDP register write; no VDP yet)
+    putWords(user[0], 0x200, {0x33FC, 0x8104, 0x00C0, 0x0004, 0x4E71});
+    putWords(user[1], 0x20, {0x0010});
+    putWords(user[1], 0x30, {0x60FE});  // bra.s * (spins)
+    auto disc = machineDisc(d, user);
+    CHECK(disc != nullptr);
+    if (!disc) return;
+    SegaCd m;
+    std::string err;
+    CHECK(m.loadBootPrograms(*disc, err));
+    BootProbe p = m.probeBoot(500);
+    CHECK_EQ(p.main.instructions, uint64_t(1));
+    CHECK_EQ(p.main.stopReason, std::string("unemulated hardware access"));
+    CHECK_EQ(p.main.unmapped.size(), size_t(1));
+    if (!p.main.unmapped.empty()) CHECK_EQ(p.main.unmapped[0], std::string("$C00004"));
+    CHECK_EQ(p.sub.instructions, uint64_t(500));
+    CHECK_EQ(p.sub.stopReason, std::string("still running after the instruction limit"));
+    fs::remove_all(d);
+}

@@ -18,7 +18,12 @@ own legally dumped disc there is no game.
 Phase 1 (groundwork): the disc reader. It opens a CUE sheet (one BIN for the whole disc, or
 one BIN per track as redump sets ship) or a CHD image, reads the data track's ISO9660 file system and the
 Sega CD system area, and checks that the disc is the supported US release (product code
-T-95035). The resource-pack decompressor comes next.
+T-95035).
+
+Phase 2 (in progress): the machine. Both 68000s run on [Moira](https://github.com/dirkwhoffmann/Moira)
+(MIT, v3.0) with the main and sub memory maps. The boot programs are loaded from the disc and run
+until they call the BIOS or touch hardware that isn't emulated yet; the app shows how far each CPU
+got. BIOS replacement, the video chip and sound come next.
 
 ## Android
 
