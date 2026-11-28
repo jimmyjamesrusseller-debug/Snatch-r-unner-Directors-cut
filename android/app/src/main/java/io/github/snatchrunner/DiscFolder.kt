@@ -32,7 +32,8 @@ class DiscFolder(private val resolver: ContentResolver, private val tree: Uri) {
         return out.sortedBy { it.name.lowercase() }
     }
 
-    /** Opens the folder's first .cue sheet and every image file next to it, then inspects the disc. */
+    /** Opens the folder's first .cue sheet and every image file next to it, then inspects the disc.
+     *  Native code reads through the open descriptors with pread; they stay open until it returns. */
     fun inspect(): String {
         val entries = list()
         val cue = entries.firstOrNull { it.name.endsWith(".cue", ignoreCase = true) }

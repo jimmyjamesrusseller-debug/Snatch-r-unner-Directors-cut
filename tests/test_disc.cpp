@@ -255,3 +255,26 @@ TEST(cue_text_with_resolver_and_report) {
     CHECK(err.find("gone.bin") != std::string::npos);
     fs::remove_all(d);
 }
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+
+TEST(reads_through_open_descriptor) {
+    // Mirrors Android: the file is reachable only through an already-open descriptor.
+    fs::path d = tempDir("fd");
+    auto user = buildDataTrack();
+    fs::path bin = d / "t1.bin";
+    { std::ofstream f(bin, std::ios::binary); writeRaw2352(f, user); }
+    int fd = ::open(bin.c_str(), O_RDONLY);
+    CHECK(fd >= 0);
+    fs::remove(bin);  // the path is gone; only the descriptor remains
+    std::string err;
+    auto disc = Disc::fromCueText("FILE \"t1.bin\" BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\n",
+        [&](const std::string&) { return "fd:" + std::to_string(fd); }, err);
+    CHECK(disc != nullptr);
+    if (disc) checkVolume(*disc);
+    ::close(fd);
+    fs::remove_all(d);
+}
+#endif

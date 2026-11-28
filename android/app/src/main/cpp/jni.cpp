@@ -31,13 +31,13 @@ std::string lower(std::string s) {
 extern "C" JNIEXPORT jstring JNICALL
 Java_io_github_snatchrunner_NativeCore_inspectDisc(JNIEnv* env, jclass, jstring cueText,
                                                    jobjectArray names, jintArray fds) {
-    std::vector<std::pair<std::string, std::string>> files;  // lower-case name -> fd path
+    std::vector<std::pair<std::string, std::string>> files;  // lower-case name -> "fd:N"
     jsize n = env->GetArrayLength(names);
     std::vector<jint> fdv(static_cast<size_t>(n));
     env->GetIntArrayRegion(fds, 0, n, fdv.data());
     for (jsize i = 0; i < n; ++i) {
         auto name = static_cast<jstring>(env->GetObjectArrayElement(names, i));
-        files.emplace_back(lower(jstr(env, name)), "/proc/self/fd/" + std::to_string(fdv[size_t(i)]));
+        files.emplace_back(lower(jstr(env, name)), "fd:" + std::to_string(fdv[size_t(i)]));
         env->DeleteLocalRef(name);
     }
     auto resolve = [&](const std::string& cueName) {

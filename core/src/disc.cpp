@@ -1,5 +1,7 @@
 #include "snr/disc.h"
 
+#include "snr/file_io.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -14,11 +16,6 @@ std::string dirOf(const std::string& path) {
     return pos == std::string::npos ? std::string() : path.substr(0, pos + 1);
 }
 
-uint64_t realFileSize(const std::string& path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) return 0;
-    return uint64_t(f.tellg());
-}
 
 std::string upper(std::string s) {
     for (auto& c : s) c = char(std::toupper(static_cast<unsigned char>(c)));
@@ -138,7 +135,7 @@ std::unique_ptr<Disc> Disc::openCue(const std::string& cuePath, std::string& err
 std::unique_ptr<Disc> Disc::fromCueText(const std::string& cueText, const PathResolver& resolve,
                                         std::string& err) {
     auto disc = std::unique_ptr<Disc>(new Disc());
-    if (!parseCue(cueText, resolve, realFileSize, disc->tracks_, err)) return nullptr;
+    if (!parseCue(cueText, resolve, fileSize, disc->tracks_, err)) return nullptr;
     if (!disc->dataTrack()) { err = "no data track"; return nullptr; }
     return disc;
 }
@@ -151,13 +148,9 @@ const Track* Disc::dataTrack() const {
 bool Disc::readDataSector(uint32_t lba, uint8_t* out) const {
     const Track* t = dataTrack();
     if (!t || lba >= t->sectorCount) return false;
-    std::ifstream f(t->file, std::ios::binary);
-    if (!f) return false;
     uint64_t pos = t->fileOffset + uint64_t(lba) * t->sectorSize();
     if (t->mode == TrackMode::Mode1_2352) pos += 16;  // 12 sync + 4 header bytes
-    f.seekg(std::streamoff(pos));
-    f.read(reinterpret_cast<char*>(out), 2048);
-    return bool(f);
+    return readAt(t->file, pos, out, 2048);
 }
 
 bool Disc::readData(uint64_t offset, uint8_t* out, size_t size) const {
@@ -177,11 +170,7 @@ bool Disc::readAudio(int trackNumber, uint32_t lba, uint8_t* out, uint32_t secto
     for (auto& t : tracks_) {
         if (t.number != trackNumber || t.mode != TrackMode::Audio) continue;
         if (lba + sectors > t.sectorCount) return false;
-        std::ifstream f(t.file, std::ios::binary);
-        if (!f) return false;
-        f.seekg(std::streamoff(t.fileOffset + uint64_t(lba) * 2352));
-        f.read(reinterpret_cast<char*>(out), std::streamsize(sectors) * 2352);
-        return bool(f);
+        return readAt(t.file, t.fileOffset + uint64_t(lba) * 2352, out, size_t(sectors) * 2352);
     }
     return false;
 }

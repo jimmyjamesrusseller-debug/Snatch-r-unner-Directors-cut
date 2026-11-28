@@ -1,5 +1,6 @@
 add_library(snr_core STATIC
   src/disc.cpp
+  src/file_io.cpp
   src/iso9660.cpp
   src/report.cpp
   src/segacd_header.cpp)
