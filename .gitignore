@@ -1,0 +1,20 @@
+# Build output
+build/
+out/
+.cxx/
+.gradle/
+local.properties
+
+# Never commit game data or anything derived from it.
+*.bin
+*.BIN
+*.cue
+*.CUE
+*.chd
+*.iso
+*.img
+*.wav
+*.ppm
+game/
+extracted/
+gen/
