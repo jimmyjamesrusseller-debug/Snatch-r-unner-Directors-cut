@@ -65,6 +65,18 @@ public:
     uint16_t cram[64] = {};
     uint16_t vsram[40] = {};
 
+    template <class S>
+    void state(S& s) {
+        s.bytes(vram, sizeof vram);
+        s.bytes(cram, sizeof cram);
+        s.bytes(vsram, sizeof vsram);
+        s.bytes(reg_, sizeof reg_);
+        s.pod(pending_); s.pod(code_); s.pod(addr_); s.pod(fillPending_); s.pod(vblank_);
+        s.pod(vintPending_); s.pod(hintPending_); s.pod(extPending_); s.pod(latchRequest_);
+        s.pod(hvLatch_); s.pod(hcounter_); s.pod(line_); s.pod(portWrites_); s.pod(dmaCount_);
+        s.bytes(activeWrites, sizeof activeWrites);
+    }
+
 private:
     void writeTarget(uint16_t v);
     uint16_t vramWord(uint32_t a) const { a &= 0xFFFE; return uint16_t(vram[a] << 8 | vram[a + 1]); }

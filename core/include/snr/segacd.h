@@ -43,6 +43,8 @@ struct RunReport {
     std::string pcm;                      // PCM chip state at the end
     std::string drive;                    // CD drive and Word RAM state at the end
     std::string video;                    // VDP state and mid-frame changes in the last frame
+    std::string menuFinder;               // candidate menu cursor bytes in main RAM
+    std::string polls;                    // what each CPU has been reading lately
 };
 
 class SegaCd {
@@ -63,13 +65,21 @@ public:
     void setPad(uint8_t buttons);
     // Konami Justifier light gun in port 2 (empty while not connected). x, y: the aimed picture
     // pixel (x within frameWidth()). onScreen false = aimed off the screen (a shot there reloads).
-    void setGun(bool connected, int x, int y, bool onScreen, bool trigger);
+    // start: the gun's own Start button.
+    void setGun(bool connected, int x, int y, bool onScreen, bool trigger, bool start = false);
+    // True while the game is using the gun (port 2 /HL and the external interrupt both on),
+    // i.e. in shooting scenes; elsewhere the app turns taps into button presses.
+    bool gunInUse() const;
     // The internal backup RAM (saved games), to keep between runs. Load it after
     // loadBootPrograms (which empties it). backupRamChanges() goes up whenever the game writes,
     // deletes or formats, so the app knows when to save.
     std::vector<uint8_t> saveBackupRam() const;
     bool loadBackupRam(const std::vector<uint8_t>& data);
     uint32_t backupRamChanges() const;
+    // Save states: a snapshot of the whole machine, for the same disc. loadState returns false
+    // (and changes nothing) for a damaged snapshot or one from another disc or app version.
+    std::vector<uint8_t> saveState();
+    bool loadState(const std::vector<uint8_t>& data);
     void runFrame();
     // The last frame: kScreenWidth x kScreenHeight pixels, 0xAARRGGBB. frameWidth() is 320 or 256
     // (H40 / H32 mode); pixels to the right of it are black.

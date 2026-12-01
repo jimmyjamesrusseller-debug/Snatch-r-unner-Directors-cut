@@ -49,6 +49,24 @@ public:
         jumpTo(ret);
     }
 
+    // Save state: everything the core keeps between instructions.
+    template <class S>
+    void state(S& s) {
+        s.pod(clock);
+        s.pod(reg);
+        s.pod(queue);
+        s.pod(irqMode);
+        s.pod(ipl);
+        s.pod(fcl);
+        s.pod(fcSource);
+        s.pod(exception);
+        s.pod(cp);
+        s.pod(loopModeDelay);
+        s.pod(readBuffer);
+        s.pod(writeBuffer);
+        s.pod(flags);
+    }
+
     void setCarry(bool c) { setCCR(uint8_t((getCCR() & ~1) | (c ? 1 : 0))); }
 
 private:

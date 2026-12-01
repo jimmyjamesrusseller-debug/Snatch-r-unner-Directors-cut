@@ -139,9 +139,36 @@ Java_io_github_snatchrunner_NativeCore_runFrame(JNIEnv* env, jclass, jlong handl
 // Light gun in port 2: aimed picture pixel, on/off the screen, trigger.
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_snatchrunner_NativeCore_setGun(JNIEnv*, jclass, jlong handle, jboolean connected, jint x, jint y,
-                                              jboolean onScreen, jboolean trigger) {
+                                              jboolean onScreen, jboolean trigger, jboolean start) {
     auto* game = reinterpret_cast<Game*>(handle);
-    if (game) game->machine.setGun(connected, x, y, onScreen, trigger);
+    if (game) game->machine.setGun(connected, x, y, onScreen, trigger, start);
+}
+
+// Save states.
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_io_github_snatchrunner_NativeCore_saveState(JNIEnv* env, jclass, jlong handle) {
+    auto* game = reinterpret_cast<Game*>(handle);
+    std::vector<uint8_t> bytes;
+    if (game) bytes = game->machine.saveState();
+    jbyteArray out = env->NewByteArray(jsize(bytes.size()));
+    if (out) env->SetByteArrayRegion(out, 0, jsize(bytes.size()), reinterpret_cast<const jbyte*>(bytes.data()));
+    return out;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_snatchrunner_NativeCore_loadState(JNIEnv* env, jclass, jlong handle, jbyteArray data) {
+    auto* game = reinterpret_cast<Game*>(handle);
+    if (!game || !data) return JNI_FALSE;
+    std::vector<uint8_t> bytes(static_cast<size_t>(env->GetArrayLength(data)));
+    env->GetByteArrayRegion(data, 0, jsize(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
+    return game->machine.loadState(bytes) ? JNI_TRUE : JNI_FALSE;
+}
+
+// True while the game is using the light gun (shooting scenes).
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_snatchrunner_NativeCore_gunInUse(JNIEnv*, jclass, jlong handle) {
+    auto* game = reinterpret_cast<Game*>(handle);
+    return game && game->machine.gunInUse() ? JNI_TRUE : JNI_FALSE;
 }
 
 // Puts saved backup RAM back (before the first frame). False if the data is not a valid save.

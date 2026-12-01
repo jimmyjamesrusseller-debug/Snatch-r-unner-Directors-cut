@@ -13,9 +13,10 @@ import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.min
 
-/** Shows the game picture and on-screen pad controls (D-pad, A, B, C, Start). With the light gun
- *  on, a tap on the picture aims and shoots there; a tap off the picture, or a second finger,
- *  shoots off the screen, which reloads. */
+/** Shows the game picture and on-screen pad controls (D-pad, A, B, C, Start). A tap on the
+ *  picture presses A (to pick the highlighted menu item). In shooting scenes, with the light gun
+ *  on, a tap on the picture aims and shoots there instead; a tap off the picture, or a second
+ *  finger, shoots off the screen, which reloads. */
 class GameView(context: Context) : View(context) {
 
     /** Buttons held right now, as [Pad] bits. Read by the emulation thread. */
@@ -27,8 +28,13 @@ class GameView(context: Context) : View(context) {
     @Volatile
     var gunEnabled = true
 
-    /** The light gun for one frame, in picture pixels. */
-    class Gun(val connected: Boolean, val x: Int, val y: Int, val onScreen: Boolean, val trigger: Boolean)
+    /** Set each frame: the game is in a shooting scene (it is using the gun). */
+    @Volatile
+    var gunInUse = false
+
+    /** The light gun for one frame, in picture pixels, and pad bits pressed by taps. */
+    class Gun(val connected: Boolean, val x: Int, val y: Int, val onScreen: Boolean, val trigger: Boolean,
+              val tapPad: Int)
 
     private val gunLock = Any()
     private var gunX = 0
@@ -40,6 +46,7 @@ class GameView(context: Context) : View(context) {
     private var holdFrames = 0
     private var lastTrigger = false
     private var shotAtMs = 0L
+    private var tapIsA = false                 // the current tap presses A instead of shooting
 
     private val lock = Any()
     private val frame = Bitmap.createBitmap(SCREEN_W, SCREEN_H, Bitmap.Config.ARGB_8888)
@@ -61,6 +68,9 @@ class GameView(context: Context) : View(context) {
 
     private val dpad = Control("", 0)
     private val buttons = listOf(Control("A", Pad.A), Control("B", Pad.B), Control("C", Pad.C), Control("START", Pad.START))
+    // The light gun's own Start button (shown while the gun is on).
+    private val gunStart = Control("GUN START", GUN_START)
+    private fun controls() = if (gunEnabled) buttons + gunStart else buttons
 
     /** Called from the emulation thread with a finished frame. */
     fun present(pixels: IntArray, width: Int) {
@@ -87,7 +97,8 @@ class GameView(context: Context) : View(context) {
             trigger = shotPointers.isNotEmpty() || holdFrames > 0
         }
         lastTrigger = trigger
-        Gun(gunEnabled, gunX, gunY, gunOnScreen, trigger)
+        if (tapIsA) Gun(gunEnabled, gunX, gunY, gunOnScreen, false, if (trigger) Pad.A else 0)
+        else Gun(gunEnabled, gunX, gunY, gunOnScreen, trigger, 0)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -108,6 +119,7 @@ class GameView(context: Context) : View(context) {
             c.cx = fw * 0.90f; c.cy = top + area * 0.35f
             listOf(a, b, c).forEach { it.r = br }
             start.cx = fw * 0.5f; start.cy = top + area * 0.85f; start.r = br * 0.8f
+            gunStart.cx = fw * 0.8f; gunStart.cy = start.cy; gunStart.r = br * 0.8f
         } else {
             // Landscape: picture fills the height, controls on both sides over the edges.
             val gw = fh * 4f / 3f
@@ -120,6 +132,7 @@ class GameView(context: Context) : View(context) {
             c.cx = fw - br * 1.2f; c.cy = fh - br * 3.6f
             listOf(a, b, c).forEach { it.r = br }
             start.cx = fw / 2f; start.cy = fh - br; start.r = br * 0.7f
+            gunStart.cx = fw / 2f + br * 2.4f; gunStart.cy = start.cy; gunStart.r = br * 0.7f
         }
     }
 
@@ -149,10 +162,10 @@ class GameView(context: Context) : View(context) {
         canvas.drawText("▼", dpad.cx, dpad.cy + dpad.r * 0.75f, text)
         canvas.drawText("◀", dpad.cx - dpad.r * 0.65f, dpad.cy + dpad.r * 0.1f, text)
         canvas.drawText("▶", dpad.cx + dpad.r * 0.65f, dpad.cy + dpad.r * 0.1f, text)
-        for (b in buttons) {
+        for (b in controls()) {
             fill.color = if (held and b.bits != 0) 0x88FFFFFF.toInt() else 0x33FFFFFF
             canvas.drawCircle(b.cx, b.cy, b.r, fill)
-            text.textSize = if (b.label.length > 1) b.r * 0.45f else b.r * 0.8f
+            text.textSize = if (b.label.length > 5) b.r * 0.3f else if (b.label.length > 1) b.r * 0.45f else b.r * 0.8f
             canvas.drawText(b.label, b.cx, b.cy + text.textSize * 0.35f, text)
         }
     }
@@ -164,8 +177,15 @@ class GameView(context: Context) : View(context) {
                     val i = e.actionIndex
                     val x = e.getX(i)
                     val y = e.getY(i)
-                    if (gunEnabled && hit(x, y) == 0) {
+                    val shooting = gunEnabled && gunInUse
+                    if (hit(x, y) == 0 && shotPointers.isEmpty() && !shooting && gameRect.contains(x, y)) {
+                        // Not a shooting scene: a tap on the picture presses A.
+                        tapIsA = true
+                        shotPointers.add(e.getPointerId(i))
+                        ++shots
+                    } else if (shooting && hit(x, y) == 0) {
                         // On the picture: shoot there. Off it, or a second finger: reload.
+                        tapIsA = false
                         aim(x, y, gameRect.contains(x, y) && shotPointers.isEmpty())
                         shotPointers.add(e.getPointerId(i))
                         ++shots
@@ -174,7 +194,7 @@ class GameView(context: Context) : View(context) {
                 }
                 MotionEvent.ACTION_MOVE -> {
                     // Holding the first shooting finger down and sliding it moves the aim.
-                    if (shotPointers.size == 1 && gunOnScreen) {
+                    if (shotPointers.size == 1 && gunOnScreen && !tapIsA) {
                         val i = e.findPointerIndex(shotPointers.first())
                         if (i >= 0 && gameRect.contains(e.getX(i), e.getY(i))) aim(e.getX(i), e.getY(i), true)
                     }
@@ -230,7 +250,7 @@ class GameView(context: Context) : View(context) {
                 else -> Pad.UP or Pad.RIGHT
             }
         }
-        for (b in buttons) if (hypot(x - b.cx, y - b.cy) <= b.r * 1.2f) return b.bits
+        for (b in controls()) if (hypot(x - b.cx, y - b.cy) <= b.r * 1.2f) return b.bits
         return 0
     }
 
@@ -238,5 +258,7 @@ class GameView(context: Context) : View(context) {
         const val SCREEN_W = 320
         const val SCREEN_H = 224
         private const val SHOT_FRAMES = 4
+        /** In [pad]: the light gun's Start button (not a pad button). */
+        const val GUN_START = 0x100
     }
 }

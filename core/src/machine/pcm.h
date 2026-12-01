@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace snr {
@@ -31,6 +32,15 @@ public:
     bool enabled() const { return enabled_; }
     uint8_t channelsOn() const { return on_; }
     uint32_t position(int ch) const { return chan_[ch & 7].addr >> 11; }
+    // One channel's registers and the wave byte at its position, for reports.
+    std::string describe(int ch) const;
+
+    template <class S>
+    void state(S& s) {
+        s.vec(ram_);
+        s.bytes(chan_, sizeof chan_);
+        s.pod(bank_); s.pod(index_); s.pod(on_); s.pod(enabled_);
+    }
 
 private:
     struct Channel {

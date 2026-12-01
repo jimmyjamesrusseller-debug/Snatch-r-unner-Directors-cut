@@ -3,6 +3,7 @@
 #include "ymfm_opn.h"
 
 #include <algorithm>
+#include <cstring>
 
 namespace snr {
 
@@ -72,6 +73,68 @@ void Fm::run(uint64_t now, std::vector<int16_t>& out) {
     out.insert(out.end(), pending_.begin(), pending_.end());
     pending_.clear();
     chip_->sync(now, out);
+}
+
+// Layout: ymfm block length (u32) + block, time, timers, DC blocker, pending samples, writes.
+void Fm::saveState(std::vector<uint8_t>& out) {
+    std::vector<uint8_t> ym;
+    ymfm::ymfm_saved_state st(ym, true);
+    chip_->ym.save_restore(st);
+    auto put = [&](const void* p, size_t n) {
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        out.insert(out.end(), b, b + n);
+    };
+    uint32_t n = uint32_t(ym.size());
+    put(&n, 4);
+    put(ym.data(), ym.size());
+    put(&chip_->time, sizeof chip_->time);
+    put(chip_->timerAt, sizeof chip_->timerAt);
+    put(chip_->lastIn, sizeof chip_->lastIn);
+    put(chip_->lastOut, sizeof chip_->lastOut);
+    uint32_t p = uint32_t(pending_.size());
+    put(&p, 4);
+    put(pending_.data(), pending_.size() * sizeof(int16_t));
+    put(&writes_, sizeof writes_);
+}
+
+bool Fm::loadState(const std::vector<uint8_t>& in) {
+    size_t at = 0;
+    auto get = [&](void* p, size_t n) {
+        if (in.size() - at < n) return false;
+        std::memcpy(p, in.data() + at, n);
+        at += n;
+        return true;
+    };
+    uint32_t n = 0;
+    if (!get(&n, 4) || in.size() - at < n) return false;
+    // ymfm reads its block blindly: check the size against a fresh save first.
+    std::vector<uint8_t> probe;
+    {
+        ymfm::ymfm_saved_state st(probe, true);
+        chip_->ym.save_restore(st);
+    }
+    if (probe.size() != n) return false;
+    std::vector<uint8_t> ym(in.begin() + long(at), in.begin() + long(at + n));
+    at += n;
+    uint64_t time = 0;
+    int64_t timerAt[2];
+    float lastIn[2], lastOut[2];
+    uint32_t p = 0;
+    if (!get(&time, sizeof time) || !get(timerAt, sizeof timerAt) || !get(lastIn, sizeof lastIn) ||
+        !get(lastOut, sizeof lastOut) || !get(&p, 4) || (in.size() - at) / 2 < p)
+        return false;
+    std::vector<int16_t> pending(p);
+    uint64_t writes = 0;
+    if (!get(pending.data(), size_t(p) * 2) || !get(&writes, sizeof writes) || at != in.size()) return false;
+    ymfm::ymfm_saved_state st(ym, false);
+    chip_->ym.save_restore(st);
+    chip_->time = time;
+    std::memcpy(chip_->timerAt, timerAt, sizeof timerAt);
+    std::memcpy(chip_->lastIn, lastIn, sizeof lastIn);
+    std::memcpy(chip_->lastOut, lastOut, sizeof lastOut);
+    pending_ = std::move(pending);
+    writes_ = writes;
+    return true;
 }
 
 }  // namespace snr

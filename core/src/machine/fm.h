@@ -26,6 +26,10 @@ public:
 
     uint64_t writes() const { return writes_; }
 
+    // Save state (the chip's own registers and envelopes through ymfm's save/restore).
+    void saveState(std::vector<uint8_t>& out);
+    bool loadState(const std::vector<uint8_t>& in);
+
 private:
     struct Chip;
     std::unique_ptr<Chip> chip_;
