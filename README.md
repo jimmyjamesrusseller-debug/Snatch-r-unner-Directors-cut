@@ -30,6 +30,10 @@ plays the sound (the YM2612 through [ymfm](https://github.com/aaronsgiles/ymfm),
 the RF5C164 PCM chip; CD audio tracks) and takes touch input. Back pauses the game and shows a
 report of what the machine is doing.
 
+Menus: tapping a row of a list menu (one drawn with a highlight bar, like the command menu) moves
+the highlight there with Up/Down presses, watching the picture after each, then presses A. With no
+menu on screen a tap presses A.
+
 Shooting scenes: the app emulates a Konami Justifier light gun in port 2, so tapping the picture
 aims and shoots there. A tap off the picture, or with a second finger, shoots off the screen
 (reload). The gun can be switched off in the Back menu. Saved games (the console's backup RAM)

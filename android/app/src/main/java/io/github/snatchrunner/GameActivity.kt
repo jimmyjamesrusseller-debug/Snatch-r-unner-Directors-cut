@@ -58,7 +58,8 @@ class GameActivity : Activity() {
                 val pad = view.pad
                 NativeCore.setGun(s.handle, gun.connected, gun.x, gun.y, gun.onScreen, gun.trigger,
                                   pad and GameView.GUN_START != 0)
-                val w = NativeCore.runFrame(s.handle, (pad and 0xFF) or gun.tapPad, pixels)
+                view.takeMenuTap()?.let { NativeCore.menuTap(s.handle, it[0], it[1]) }
+                val w = NativeCore.runFrame(s.handle, pad and 0xFF, pixels)
                 view.gunInUse = NativeCore.gunInUse(s.handle)
                 w
             }

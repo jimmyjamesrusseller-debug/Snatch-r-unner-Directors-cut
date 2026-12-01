@@ -30,6 +30,11 @@ object NativeCore {
     @JvmStatic
     external fun runFrame(handle: Long, pad: Int, pixels: IntArray): Int
 
+    /** A tap on picture pixel (x, y) outside shooting scenes: moves a menu's highlight bar to
+     *  that row and picks it, or presses A when there is no menu. */
+    @JvmStatic
+    external fun menuTap(handle: Long, x: Int, y: Int)
+
     /** Light gun (Konami Justifier) in port 2. x, y: aimed picture pixel (x within the width
      *  [runFrame] returns). onScreen false = aimed off the screen, so a shot reloads. */
     @JvmStatic
