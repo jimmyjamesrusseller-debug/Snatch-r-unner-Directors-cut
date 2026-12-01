@@ -217,7 +217,7 @@ struct SegaCd::Impl {
     uint8_t pad = 0;               // buttons held, SegaCd::kPad* bits
     Justifier gun;                 // light gun in port 2 (host input: kept across resets)
     bool gunWasInUse = false;
-    MenuFinder menuFinder;         // looks for the menu cursor in main RAM (for tapping menus)
+    MenuFinder menuFinder;         // looks for the menu cursor in RAM (for tapping menus)
     std::vector<uint32_t> fb = std::vector<uint32_t>(size_t(SegaCd::kScreenWidth) * SegaCd::kScreenHeight, 0xFF000000u);
     int fbWidth = 320;
     uint64_t psgWrites = 0;
@@ -302,6 +302,9 @@ struct SegaCd::Impl {
     Impl() {
         mainBus.m = this; mainBus.isMain = true;
         subBus.m = this; subBus.isMain = false;
+        menuFinder.setRegions({{"main", 0xFF0000, mainRam.data(), mainRam.size()},
+                               {"sub", 0x000000, prgRam.data(), prgRam.size()},
+                               {"word", 0x080000, wordRam.data(), wordRam.size()}});
         vdp.dmaRead = [this](uint32_t a) { return mainPeek16(a); };
         vdp.regWritten = [this](int r, uint8_t v) {
             if (line < Vdp::kActiveLines && video.changes.size() < 32) {
@@ -1565,7 +1568,7 @@ bool SegaCd::gunInUse() const {
 void SegaCd::runFrame() {
     Impl& m = *impl_;
     if (running()) {
-        m.menuFinder.frame(m.pad, m.mainRam.data());
+        m.menuFinder.frame(m.pad);
         m.runFrame();
         if (gunInUse() != m.gunWasInUse) {
             m.gunWasInUse = !m.gunWasInUse;
