@@ -10,11 +10,13 @@ using snr::MenuFinder;
 // $FF3000 a byte that follows any D-pad press (not the cursor: it also moves on left/right).
 TEST(menu_finder_finds_the_cursor) {
     MenuFinder f;
-    std::vector<uint8_t> ram(MenuFinder::kSize, 0);
+    std::vector<uint8_t> ram(0x10000, 0), other(0x100, 0);
+    f.setRegions({{"main", 0xFF0000, ram.data(), ram.size()}, {"sub", 0, other.data(), other.size()}});
     uint8_t pad = 0;
     auto run = [&](int frames) {
         for (int i = 0; i < frames; ++i) {
-            f.frame(pad, ram.data());
+            f.frame(pad);
+            other[0x40] = uint8_t(other[0x40] + 3);  // a timer in the second region
             ram[0x2000]++;
             static uint8_t last = 0;
             uint8_t edge = uint8_t(pad & ~last);
@@ -33,10 +35,12 @@ TEST(menu_finder_finds_the_cursor) {
     }
     CHECK_EQ(f.moves(true), 11);
     CHECK_EQ(f.moves(false), 2);
-    auto best = f.best(true, 3);
+    auto best = f.best(0, 3);
     CHECK(!best.empty());
-    if (!best.empty()) CHECK_EQ(best[0].addr, 0xFF1234u);
-    for (auto& c : best) CHECK(c.addr != 0xFF2000u);  // the timer changes while idle
+    if (!best.empty()) CHECK_EQ(best[0].where, std::string("main $FF1234"));
+    for (auto& c : best) CHECK(c.where != "main $FF2000" && c.where != "sub $000040");  // timers
+    auto any = f.best(2, 3);
+    CHECK(!any.empty());
     std::string s = f.describe();
-    CHECK(s.find("up/down, 11 moves: $FF1234=") != std::string::npos);
+    CHECK(s.find("up/down, 11 moves:\n    main $FF1234=") != std::string::npos);
 }

@@ -10,6 +10,7 @@
 
 #include "audio_out.h"
 #include "snr/disc.h"
+#include "snr/menu_tap.h"
 #include "snr/report.h"
 #include "snr/segacd.h"
 
@@ -35,6 +36,7 @@ std::string fullReport(const snr::Disc* disc, std::string err) {
     std::string report;
     if (!snr::describeDisc(*disc, report, err)) return report + "\nError: " + err + "\n";
     snr::SegaCd machine;
+    snr::MenuTap menuTap;             // taps on menu rows, turned into Up/Down then A
     if (!machine.loadBootPrograms(*disc, err)) return "Boot failed: " + err + "\n\n" + report;
     return snr::describeRun(machine.run(1800)) + "\n" + report;
 }
@@ -67,6 +69,7 @@ std::unique_ptr<snr::Disc> discFromCue(JNIEnv* env, jstring cueText, jobjectArra
 struct Game {
     std::unique_ptr<snr::Disc> disc;
     snr::SegaCd machine;
+    snr::MenuTap menuTap;             // taps on menu rows, turned into Up/Down then A
     uint32_t savedChanges = 0;        // backupRamChanges() when the app last took the saves
     std::unique_ptr<AudioOut> audio;  // declared last: stops before the machine goes away
 };
@@ -125,7 +128,9 @@ extern "C" JNIEXPORT jint JNICALL
 Java_io_github_snatchrunner_NativeCore_runFrame(JNIEnv* env, jclass, jlong handle, jint pad, jintArray pixels) {
     auto* game = reinterpret_cast<Game*>(handle);
     if (!game) return 0;
-    game->machine.setPad(static_cast<uint8_t>(pad));
+    uint8_t taps = game->menuTap.step(game->machine.framebuffer(), game->machine.frameWidth(),
+                                      snr::SegaCd::kScreenHeight, snr::SegaCd::kScreenWidth);
+    game->machine.setPad(static_cast<uint8_t>(pad | taps));
     game->machine.runFrame();
     size_t frames = 0;
     const int16_t* sound = game->machine.audio(frames);
@@ -134,6 +139,13 @@ Java_io_github_snatchrunner_NativeCore_runFrame(JNIEnv* env, jclass, jlong handl
     if (env->GetArrayLength(pixels) >= kPixels)
         env->SetIntArrayRegion(pixels, 0, kPixels, reinterpret_cast<const jint*>(game->machine.framebuffer()));
     return game->machine.running() ? game->machine.frameWidth() : 0;
+}
+
+// A tap on picture pixel (x, y) outside shooting scenes: picks the menu row there (or presses A).
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_snatchrunner_NativeCore_menuTap(JNIEnv*, jclass, jlong handle, jint x, jint y) {
+    auto* game = reinterpret_cast<Game*>(handle);
+    if (game) game->menuTap.tap(x, y);
 }
 
 // Light gun in port 2: aimed picture pixel, on/off the screen, trigger.
